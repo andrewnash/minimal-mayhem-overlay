@@ -80,6 +80,8 @@ pub struct CardStats {
 }
 
 fn normalize(text: &str) -> String {
+    // Quest augments are listed as "Quest: Steel Your Heart" but the card title omits the prefix.
+    let text = text.strip_prefix("Quest: ").unwrap_or(text);
     text.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
@@ -87,6 +89,11 @@ fn normalize(text: &str) -> String {
 }
 
 impl Dataset {
+    #[cfg(test)]
+    pub fn augment_name(&self, card: CardStats) -> &str {
+        &self.augments[card.augment_index].name
+    }
+
     pub fn is_weapon_of_destiny(&self, card: CardStats) -> bool {
         self.augments
             .get(card.augment_index)
@@ -164,7 +171,8 @@ mod tests {
             r#"{"patch":"test","augments":[
                 {"id":"transmute_prismatic","name":"Transmute: Prismatic","rarity":"gold","pick_rate":10},
                 {"name":"Transmute: Gold","rarity":"silver","pick_rate":20},
-                {"id":"weapon_of_destiny","name":"Weapon of Destiny","rarity":"gold","pick_rate":15}
+                {"id":"weapon_of_destiny","name":"Weapon of Destiny","rarity":"gold","pick_rate":15},
+                {"id":"quest_steel_your_heart","name":"Quest: Steel Your Heart","rarity":"prismatic","pick_rate":25}
             ],"combo_hints":{"lucian":{"transmute_prismatic":"Mystic Punch"}}}"#,
         )
         .unwrap();
@@ -185,6 +193,10 @@ mod tests {
         );
         assert_eq!(tiers.recognize("Transmute Prismatlc").unwrap().0, exact);
         assert!(tiers.recognize("This is not a card title").is_none());
+        assert_eq!(
+            tiers.recognize("Steel Your Heart").unwrap().0.augment_index,
+            3
+        );
         assert_eq!(data.combo_hint("lucian", exact), Some("Mystic Punch"));
         assert_eq!(data.combo_hint("ashe", exact), None);
         let picks: ChampionPicks = serde_json::from_str(

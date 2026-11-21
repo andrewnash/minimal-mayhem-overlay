@@ -528,11 +528,17 @@ fn save_samples(samples: &[scan::Sample], read: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_millis());
     println!("Sample {stamp}:\n{read}");
-    let full = std::fs::read_dir(&dir).is_ok_and(|entries| entries.count() >= MAX_SAMPLE_FILES);
-    if full {
-        println!("Sample folder is full; delete old samples to keep saving crops.");
-    } else if let Err(error) = scan::save_samples(&dir, &stamp.to_string(), samples) {
+    if let Err(error) = scan::save_samples(&dir, &stamp.to_string(), samples) {
         eprintln!("Could not save scan samples: {error}");
+    }
+    // Keep only the newest files. Names start with a millisecond stamp, so name order is age order.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut files: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+        files.sort();
+        let excess = files.len().saturating_sub(MAX_SAMPLE_FILES);
+        for old in &files[..excess] {
+            let _ = std::fs::remove_file(old);
+        }
     }
 }
 

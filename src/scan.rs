@@ -139,18 +139,11 @@ fn read_card(
         BitmapAlphaMode::Ignore,
     )?;
     let result = engine.RecognizeAsync(&bitmap)?.join()?;
-    let mut best = None;
     let mut lines = Vec::new();
     for line in result.Lines()? {
-        let text = line.Text()?.to_string_lossy();
-        if let Some((stats, confidence)) = tiers.recognize(&text)
-            && best.is_none_or(|(_, score)| confidence > score)
-        {
-            best = Some((stats, confidence));
-        }
-        lines.push(text);
+        lines.push(line.Text()?.to_string_lossy());
     }
-    let stats = best.map(|(stats, _)| stats);
+    let stats = best_title(tiers, &lines);
     let sample = Sample {
         pixels,
         width: crop_width,
@@ -159,6 +152,19 @@ fn read_card(
         matched: stats.is_some(),
     };
     Ok((stats, sample))
+}
+
+/// The most confident title among the OCR lines. Adjacent lines are also tried joined, because
+/// the glow on a hovered card can split its title ("In" / "rnal Conduit").
+fn best_title(tiers: &Tiers, lines: &[String]) -> Option<CardStats> {
+    let joined = lines.windows(2).map(|pair| pair.join(" "));
+    lines
+        .iter()
+        .cloned()
+        .chain(joined)
+        .filter_map(|text| tiers.recognize(&text))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(stats, _)| stats)
 }
 
 fn capture(x: i32, y: i32, width: i32, height: i32) -> Option<Vec<u8>> {
@@ -220,5 +226,32 @@ mod tests {
         // Live 3840x1440 offers: three cards at 1430/1920/2410, four at 1184/1674/2164/2654.
         assert_eq!(card_centers(3840, 1440, 3), [1431, 1920, 2409]);
         assert_eq!(card_centers(3840, 1440, 4), [1187, 1676, 2164, 2653]);
+    }
+
+    #[test]
+    fn reads_titles_from_real_ocr_lines() {
+        let data: crate::tiers::Dataset =
+            serde_json::from_str(include_str!("../data/augments.json")).unwrap();
+        let tiers = data.tiers();
+        let read = |lines: &[&str]| {
+            let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+            best_title(&tiers, &lines).map(|card| data.augment_name(card))
+        };
+        // OCR output saved from live offers.
+        let split = [
+            "In",
+            "rnal Conduit",
+            "Damage Speed",
+            "Your Abili es apply stacking Burn that",
+        ];
+        assert_eq!(read(&split), Some("Infernal Conduit"));
+        let quest = [
+            "Urf's Champion",
+            "General Damage",
+            "QUEST: Score 18 takedowns.",
+        ];
+        assert_eq!(read(&quest), Some("Quest: Urf's Champion"));
+        assert_eq!(read(&["Clown College", "Utility"]), Some("Clown College"));
+        assert_eq!(read(&["damage and", "ward.", "Gain Move Sp"]), None);
     }
 }
