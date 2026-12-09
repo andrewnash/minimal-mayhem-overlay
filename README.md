@@ -60,28 +60,33 @@ provider's global pick-rate ranking since its previous snapshot.
 While League is focused, a panel in the top-right corner shows your
 champion's item build from ARAM Mayhem statistics, and it follows what you buy:
 
-- **Core route.** The champion's best-performing three-item route, using the
-  one closest to what you already hold. Items you own get a green frame.
-- **Next.** The next item on that route. Once your build leaves the route, it
-  becomes the best remaining item for your champion, weighted toward the stat
-  families your items already lean on (crit, on-hit, AP, tank, and so on).
-  The number is how much higher the win rate is for players holding that item
-  than for the champion overall, in percentage points.
+- **Core route.** A valid, damage-lane-matched three-item route (or a synthesized
+  core when the published routes only cover an off-lane build). Items you own get
+  a green frame. Once you go off-route at 3+ items, the header switches to a
+  compact build summary (such as `AD Crit · 100% crit · needs AS`).
+- **Next.** The best next item for your current build and enemy team, locking to
+  AD or AP once you buy into a damage lane, respecting the 100% crit cap (two crit
+  items on Yasuo and Yone, four on other champions), prioritizing attack speed if
+  an auto-attack champion has none, avoiding late-game stacking items, and
+  adjusting for heavy AP or AD enemy teams.
 - **Fits your build / Options.** Three more strong items. Items that share a
   unique passive with one you hold (Maw and Sterak's, LDR and Mortal Reminder,
-  two Hydras) or that repeat its job (a second anti-heal item) are left out.
+  two Hydras, two Tear items) or that repeat its job (a second anti-heal item) are
+  left out.
 - **Vs AP / Vs AD.** When three or more enemies deal mostly magic or mostly
-  physical damage, the best magic-resist or armor items for your champion.
+  physical damage (read from each enemy's live items first, then their Mayhem
+  damage profile), the best lane-appropriate magic-resist or armor items for your
+  champion.
 - **Boots.** The best boots until you buy some, switching to Mercury's Treads
   or Plated Steelcaps against a heavy AP or AD team.
 
-The panel rereads your items and the enemy team from League's loopback
+The panel rereads your items and the enemy team's items from League's loopback
 endpoint every 3 seconds while League is focused. **Alt+F8** re-detects your
 champion. **Ctrl+F8** hides or shows the panel and the item pairing chips.
 Champion and item names come from
 [Riot Data Dragon](https://developer.riotgames.com/docs/lol#data-dragon), with
-bundled Data Dragon icons. Enemy damage type comes from Data Dragon's
-attack and magic ratings.
+bundled Data Dragon icons. Enemy damage types are inferred from their live items
+first and then from their Mayhem item-holding statistics.
 
 [Build data: AramHex](https://github.com/czgreat/aramhex-data)
 ([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)). The

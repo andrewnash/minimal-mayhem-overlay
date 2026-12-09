@@ -518,19 +518,29 @@ fn build_rows(
 ) -> Option<Vec<BuildLine>> {
     let champion = data.champions.get(id)?;
     let plan = builds.plan(id, loadout)?;
-    let route: Vec<&str> = plan.core.iter().map(|&(name, _)| name).collect();
-    let mut rows = vec![
-        BuildLine::new(
-            format!(
-                "{}  ·  core route {:.1}% win  ·  {} games",
+    let mut rows = Vec::new();
+    if let Some(core) = &plan.route {
+        let route: Vec<&str> = core.items.iter().map(|&(name, _)| name).collect();
+        let header = match (core.win, core.games) {
+            (Some(win), Some(games)) => format!(
+                "{}  ·  {}  ·  {:.1}% win  ·  {} games",
                 champion.name,
-                plan.route_win * 100.0,
-                thousands(plan.route_games)
+                plan.summary,
+                win * 100.0,
+                thousands(games)
             ),
-            &[],
-        ),
-        BuildLine::marked(route.join(" → "), &plan.core),
-    ];
+            _ => format!("{}  ·  {} core", champion.name, plan.summary),
+        };
+        rows.push(BuildLine::new(header, &[]));
+        rows.push(BuildLine::marked(route.join(" → "), &core.items));
+    } else {
+        let header = if plan.full_build {
+            format!("{}  ·  Full build  ·  {}", champion.name, plan.summary)
+        } else {
+            format!("{}  ·  {}", champion.name, plan.summary)
+        };
+        rows.push(BuildLine::new(header, &[]));
+    }
     if let Some(next) = &plan.next {
         rows.push(BuildLine::new(
             format!("Next: {}  ·  {:+.1} pp win rate", next.name, next.edge),
@@ -538,7 +548,9 @@ fn build_rows(
         ));
     }
     if !plan.options.is_empty() {
-        let label = if plan.owned > 0 {
+        let label = if plan.full_build {
+            "Swap options"
+        } else if plan.owned > 0 {
             "Fits your build"
         } else {
             "Options"
@@ -567,10 +579,14 @@ fn build_rows(
             "AramHex {}  ·  {}M Mayhem games  ·  {}",
             builds.source_patch,
             builds.games / 1_000_000,
-            match plan.owned {
-                0 => "updates as you buy".to_string(),
-                1 => "adapted to 1 item".to_string(),
-                owned => format!("adapted to {owned} items"),
+            if plan.full_build {
+                "full build".to_string()
+            } else {
+                match plan.owned {
+                    0 => "updates as you buy".to_string(),
+                    1 => "adapted to 1 item".to_string(),
+                    owned => format!("adapted to {owned} items"),
+                }
             }
         ),
         &[],

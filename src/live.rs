@@ -5,7 +5,10 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use crate::{builds::Loadout, tiers::Dataset};
+use crate::{
+    builds::{Enemy, Loadout},
+    tiers::Dataset,
+};
 
 pub fn champion(data: &Dataset) -> Option<&str> {
     snapshot(data).map(|(champion, _)| champion)
@@ -43,7 +46,12 @@ fn snapshot_from_response<'a>(data: &'a Dataset, response: &[u8]) -> Option<(&'a
         .all_players
         .iter()
         .filter(|other| other.team.is_some() && player.team.is_some() && other.team != player.team)
-        .filter_map(|other| champion_key(data, other).map(str::to_string))
+        .filter_map(|other| {
+            Some(Enemy {
+                champion: champion_key(data, other)?.to_string(),
+                items: other.items.iter().map(|item| item.item_id).collect(),
+            })
+        })
         .collect();
     let items = player.items.iter().map(|item| item.item_id).collect();
     Some((champion, Loadout { items, enemies }))
@@ -193,13 +201,20 @@ mod tests {
                 {"riotId":"Other#NA1","summonerName":"Local","rawChampionName":"game_character_displayname_Gwen"},
                 {"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Lucian","team":"ORDER",
                  "items":[{"itemID":123430,"displayName":"Rite of Ruin"},{"itemID":3006}]},
-                {"riotId":"Enemy#NA1","rawChampionName":"game_character_displayname_Lux","team":"CHAOS"}
+                {"riotId":"Enemy#NA1","rawChampionName":"game_character_displayname_Lux","team":"CHAOS",
+                 "items":[{"itemID":6655}]}
             ]
         }"#;
         let (champion, loadout) = snapshot_from_response(&data, response).unwrap();
         assert_eq!(champion, "lucian");
         assert_eq!(loadout.items, [123430, 3006]);
-        assert_eq!(loadout.enemies, ["lux"]);
+        assert_eq!(
+            loadout.enemies,
+            [Enemy {
+                champion: "lux".to_string(),
+                items: vec![6655],
+            }]
+        );
         assert!(snapshot_from_response(&data, b"{}").is_none());
     }
 

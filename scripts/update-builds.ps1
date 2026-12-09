@@ -82,16 +82,24 @@ foreach ($champion in ($dragonChampions.PSObject.Properties | Sort-Object Name))
         Write-Warning "No AramHex build sample for $($champion.Name)"
         continue
     }
+    $itemStats = Get-Stats $recommended $hero $sample.games 0.01 $isLegendary
+    $apGames = 0L; $adGames = 0L
+    foreach ($row in $itemStats) {
+        $tags = $items[[string]$row[0]].tags
+        $isAp = ($tags -contains 'SpellDamage') -and -not ($tags -contains 'Damage')
+        $isAd = ($tags -contains 'Damage') -and -not ($tags -contains 'SpellDamage')
+        if ($isAp) { $apGames += $row[1] } elseif ($isAd) { $adGames += $row[1] }
+    }
     $entry = [ordered]@{
         games = [int]$sample.games
         win = [math]::Round([double]$sample.win_rate, 4)
-        ap = $champion.Value.info.magic -gt $champion.Value.info.attack
+        ap = if ($apGames + $adGames -gt 0) { $apGames -gt $adGames } else { $champion.Value.info.magic -gt $champion.Value.info.attack }
         routes = @(foreach ($route in $routeRows) {
             $keys = @($route.items | ForEach-Object { Add-Item $_ })
             if ($keys.Count -ne 3 -or $keys -contains $null) { throw "Unknown item in $($champion.Name) route" }
             [ordered]@{ items = @($keys | ForEach-Object { [int]$_ }); games = [int]$route.games; win = [math]::Round([double]$route.win, 4) }
         })
-        items = Get-Stats $recommended $hero $sample.games 0.01 $isLegendary
+        items = $itemStats
     }
     $bootGames = $holders.PSObject.Properties[$hero].Value.games
     $boots = Get-Stats $holdings $hero $bootGames 0.03 $isBoots
