@@ -7,6 +7,7 @@ mod live;
 mod scan;
 mod tiers;
 mod tray;
+mod updater;
 
 use std::{
     cell::{Cell, RefCell},
