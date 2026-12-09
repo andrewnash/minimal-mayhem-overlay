@@ -7,6 +7,14 @@ $major, $minor = $snapshot.patch.Split('.')
 $cdn = "https://ddragon.leagueoflegends.com/cdn/$([int]$major - 10).$minor.1"
 $catalog = Invoke-RestMethod 'https://arammayhem.com/data/v1/latest/items.json' -TimeoutSec 30
 $dragon = Invoke-RestMethod "$cdn/data/en_US/item.json" -TimeoutSec 30
+# Every item the bundled build data names (keyed by the game's item ID), then the rest of the
+# catalog. The catalog lists some items under stale IDs, such as Stormrazor as 3097.
+$wanted = [ordered]@{}
+$builds = Get-Content (Join-Path $PSScriptRoot '../data/builds.json') -Raw | ConvertFrom-Json
+foreach ($entry in $builds.items.PSObject.Properties) { $wanted[$entry.Value.name] = $entry.Name }
+foreach ($item in $catalog.rows) {
+    if ($item.gameItemId -and $item.name.en -and -not $wanted.Contains($item.name.en)) { $wanted[$item.name.en] = [string]$item.gameItemId }
+}
 $client = [Net.Http.HttpClient]::new()
 $client.Timeout = [TimeSpan]::FromSeconds(30)
 $sprites = @{}
@@ -14,9 +22,9 @@ $atlas = [IO.MemoryStream]::new()
 $size = 20
 $count = 0
 try {
-    foreach ($item in ($catalog.rows | Sort-Object { $_.name.en })) {
-        if (-not $item.gameItemId -or -not $item.name.en) { continue }
-        $image = $dragon.data.PSObject.Properties[[string]$item.gameItemId].Value.image
+    foreach ($itemName in ($wanted.Keys | Sort-Object)) {
+        $id = $wanted[$itemName]
+        $image = ($dragon.data.PSObject.Properties[$id] ?? $dragon.data.PSObject.Properties[[string]([int]$id % 10000)]).Value.image
         if (-not $image.sprite) { continue }
         if (-not $sprites.ContainsKey($image.sprite)) {
             $bytes = $client.GetByteArrayAsync("$cdn/img/sprite/$($image.sprite)").GetAwaiter().GetResult()
@@ -29,8 +37,8 @@ try {
             } finally { $stream.Dispose() }
         }
 
-        $name = [Text.Encoding]::UTF8.GetBytes($item.name.en)
-        if ($name.Length -gt 255) { throw "Item name too long: $($item.name.en)" }
+        $name = [Text.Encoding]::UTF8.GetBytes($itemName)
+        if ($name.Length -gt 255) { throw "Item name too long: $itemName" }
         $atlas.WriteByte([byte]$name.Length)
         $atlas.Write($name, 0, $name.Length)
         $bitmap = [Drawing.Bitmap]::new($size, $size, [Drawing.Imaging.PixelFormat]::Format32bppRgb)

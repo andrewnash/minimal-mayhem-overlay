@@ -45,13 +45,16 @@ const AUTO_POLL: Duration = Duration::from_millis(1000);
 const ACTIVE_TICK: u32 = 25;
 const IDLE_TICK: u32 = 1000;
 const CHAMPION_RETRY: Duration = Duration::from_secs(5);
+/// How often the build panel rereads your items and the enemy team while League is focused.
+const LOADOUT_POLL: Duration = Duration::from_secs(3);
 /// Minimum time between saved scan samples, and the most sample files kept on disk.
 const SAMPLE_GAP: Duration = Duration::from_secs(2);
 const MAX_SAMPLE_FILES: usize = 600;
 /// Below League's top-right score and timer readout.
 const BUILD_TOP: i32 = 80;
-const BUILD_WIDTH: i32 = 446;
-const BUILD_HEIGHT: i32 = 144;
+const BUILD_WIDTH: i32 = 640;
+const BUILD_ROW: i32 = 24;
+const BUILD_PAD: i32 = 12;
 const BADGE_HEIGHT: i32 = 34;
 const HINT_HEIGHT: i32 = 24;
 const HINT_TOP: i32 = BADGE_HEIGHT + 3;
@@ -66,7 +69,7 @@ thread_local! {
     static HEADER: RefCell<Option<Vec<u16>>> = const { RefCell::new(None) };
     static SHOW_BUILDS: Cell<bool> = const { Cell::new(true) };
     static BUILD_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
-    static BUILD_ROWS: RefCell<Option<[BuildLine; 5]>> = const { RefCell::new(None) };
+    static BUILD_ROWS: RefCell<Vec<BuildLine>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Default)]
@@ -80,14 +83,24 @@ struct Badge {
 
 struct BuildLine {
     text: Vec<u16>,
-    icons: [Option<icons::Icon>; 2],
+    /// Up to three item icons, each flagged when you already hold the item.
+    icons: Vec<(icons::Icon, bool)>,
 }
 
 impl BuildLine {
     fn new(label: String, items: &[&str]) -> Self {
+        let items: Vec<_> = items.iter().map(|&name| (name, false)).collect();
+        Self::marked(label, &items)
+    }
+
+    fn marked(label: String, items: &[(&str, bool)]) -> Self {
         Self {
             text: label.encode_utf16().collect(),
-            icons: std::array::from_fn(|i| items.get(i).and_then(|name| icons::find(name))),
+            icons: items
+                .iter()
+                .filter_map(|&(name, held)| Some((icons::find(name)?, held)))
+                .take(3)
+                .collect(),
         }
     }
 }
@@ -129,6 +142,7 @@ fn run(check_ocr: bool) -> Result<()> {
     let data: tiers::Dataset =
         serde_json::from_str(include_str!("../data/augments.json")).expect("bundled tier dataset");
     let tiers = data.tiers();
+    let builds = builds::Builds::load();
     let champion_override = std::env::args()
         .skip_while(|arg| arg != "--champion")
         .nth(1)
@@ -171,6 +185,8 @@ fn run(check_ocr: bool) -> Result<()> {
         let mut build_game = None;
         let mut champion: Option<&str> = None;
         let mut champion_checked: Option<Instant> = None;
+        let mut loadout = builds::Loadout::default();
+        let mut build_stale = false;
         let mut last_sample = String::new();
         let mut last_saved: Option<Instant> = None;
         loop {
@@ -207,19 +223,36 @@ fn run(check_ocr: bool) -> Result<()> {
                     champion = None;
                     champion_checked = None;
                 }
-                if champion.is_none()
-                    && champion_checked.is_none_or(|at| at.elapsed() >= CHAMPION_RETRY)
+                // Find the champion, then keep following the items you buy while the panel is on.
+                let wait = if champion.is_none() {
+                    CHAMPION_RETRY
+                } else {
+                    LOADOUT_POLL
+                };
+                if (champion.is_none() || SHOW_BUILDS.get())
+                    && champion_checked.is_none_or(|at| at.elapsed() >= wait)
                 {
                     champion_checked = Some(Instant::now());
-                    champion = champion_override
-                        .as_deref()
-                        .or_else(|| live::champion(&data));
+                    let live = live::snapshot(&data);
+                    if champion.is_none() {
+                        champion = champion_override
+                            .as_deref()
+                            .or(live.as_ref().map(|&(id, _)| id));
+                    }
+                    if let Some((_, fresh)) = live
+                        && fresh != loadout
+                    {
+                        loadout = fresh;
+                        build_stale = true;
+                    }
                 }
                 if SHOW_BUILDS.get()
-                    && !build_shown
-                    && let Some(rows) = champion.and_then(|id| build_rows(&data, id))
+                    && (!build_shown || build_stale)
+                    && let Some(rows) =
+                        champion.and_then(|id| build_rows(&data, &builds, id, &loadout))
                 {
-                    build_shown = show_build(build_overlay, game, rows)?;
+                    build_stale = false;
+                    build_shown = show_build(build_overlay, game, rows, build_shown)?;
                 }
                 let ctrl = key_down(VK_CONTROL);
                 let shift = key_down(VK_SHIFT);
@@ -366,19 +399,17 @@ fn run(check_ocr: bool) -> Result<()> {
                                                         picks.weapon_items(&data, card)
                                                     })
                                                     .map(|items| {
-                                                        let names: [&str; 2] =
-                                                            std::array::from_fn(|i| {
-                                                                items
-                                                                    .get(i)
-                                                                    .map_or("", String::as_str)
-                                                            });
+                                                        let names: Vec<&str> = items
+                                                            .iter()
+                                                            .map(String::as_str)
+                                                            .collect();
                                                         BuildLine::new(items.join(" / "), &names)
                                                     })
                                                     .or_else(|| {
                                                         data.is_weapon_of_destiny(card)
                                                             .then(|| {
                                                                 champion.and_then(|id| {
-                                                                    weapon_line(&data, id)
+                                                                    weapon_line(&builds, id)
                                                                 })
                                                             })
                                                             .flatten()
@@ -479,36 +510,88 @@ fn key_down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
 }
 
-fn build_rows(data: &tiers::Dataset, id: &str) -> Option<[BuildLine; 5]> {
+fn build_rows(
+    data: &tiers::Dataset,
+    builds: &builds::Builds,
+    id: &str,
+    loadout: &builds::Loadout,
+) -> Option<Vec<BuildLine>> {
     let champion = data.champions.get(id)?;
-    let build = builds::for_champion(id, &champion.role)?;
-    Some([
-        BuildLine::new(format!("{}  ·  {}", champion.name, build.name), &[]),
+    let plan = builds.plan(id, loadout)?;
+    let route: Vec<&str> = plan.core.iter().map(|&(name, _)| name).collect();
+    let mut rows = vec![
         BuildLine::new(
-            format!("Core: {} → {}", build.core[0], build.core[1]),
-            &build.core[..2],
-        ),
-        BuildLine::new(
-            format!("Then consider: {}", build.core[2]),
-            &build.core[2..],
-        ),
-        BuildLine::new(
-            format!("Options: {} / {}", build.options[0], build.options[1]),
-            &build.options,
-        ),
-        BuildLine::new(
-            format!("Curated item options  ·  Patch {}", data.patch),
+            format!(
+                "{}  ·  core route {:.1}% win  ·  {} games",
+                champion.name,
+                plan.route_win * 100.0,
+                thousands(plan.route_games)
+            ),
             &[],
         ),
-    ])
+        BuildLine::marked(route.join(" → "), &plan.core),
+    ];
+    if let Some(next) = &plan.next {
+        rows.push(BuildLine::new(
+            format!("Next: {}  ·  {:+.1} pp win rate", next.name, next.edge),
+            &[next.name],
+        ));
+    }
+    if !plan.options.is_empty() {
+        let label = if plan.owned > 0 {
+            "Fits your build"
+        } else {
+            "Options"
+        };
+        rows.push(BuildLine::new(
+            format!("{label}: {}", plan.options.join(" / ")),
+            &plan.options,
+        ));
+    }
+    if let Some(defense) = &plan.defense {
+        rows.push(BuildLine::new(
+            format!(
+                "Vs {} {}: {}",
+                defense.threat,
+                if defense.magic { "AP" } else { "AD" },
+                defense.items.join(" / ")
+            ),
+            &defense.items,
+        ));
+    }
+    if let Some(boots) = plan.boots {
+        rows.push(BuildLine::new(format!("Boots: {boots}"), &[boots]));
+    }
+    rows.push(BuildLine::new(
+        format!(
+            "AramHex {}  ·  {}M Mayhem games  ·  {}",
+            builds.source_patch,
+            builds.games / 1_000_000,
+            match plan.owned {
+                0 => "updates as you buy".to_string(),
+                1 => "adapted to 1 item".to_string(),
+                owned => format!("adapted to {owned} items"),
+            }
+        ),
+        &[],
+    ));
+    Some(rows)
 }
 
-/// Weapon of Destiny upgrades the first legendary item, so suggest the bundled build's first core
-/// item when no per-champion pick data is installed.
-fn weapon_line(data: &tiers::Dataset, id: &str) -> Option<BuildLine> {
-    let champion = data.champions.get(id)?;
-    let first = builds::for_champion(id, &champion.role)?.core[0];
-    Some(BuildLine::new(format!("Weapon: {first}"), &[first]))
+/// 25276 as "25k", 940 as "940".
+fn thousands(count: u32) -> String {
+    if count >= 1000 {
+        format!("{}k", count / 1000)
+    } else {
+        count.to_string()
+    }
+}
+
+/// Weapon of Destiny upgrades the first legendary item, so suggest the items Weapon of Destiny
+/// players on this champion did best with.
+fn weapon_line(builds: &builds::Builds, id: &str) -> Option<BuildLine> {
+    let items = builds.weapon(id);
+    (!items.is_empty()).then(|| BuildLine::new(format!("Weapon: {}", items.join(" / ")), &items))
 }
 
 fn foreground_game() -> Option<HWND> {
@@ -551,13 +634,19 @@ unsafe fn report_visibility(overlay: HWND) {
 }
 
 /// Pins the item-build panel to the game's top-right corner. Returns whether it is showing.
-unsafe fn show_build(build_overlay: HWND, game: HWND, rows: [BuildLine; 5]) -> Result<bool> {
+unsafe fn show_build(
+    build_overlay: HWND,
+    game: HWND,
+    rows: Vec<BuildLine>,
+    was_shown: bool,
+) -> Result<bool> {
     let area = unsafe { game_area(game)? };
     let width = BUILD_WIDTH.min(area.right - area.left - 32);
-    if width <= 0 || area.bottom - area.top < BUILD_TOP + BUILD_HEIGHT + 32 {
+    let height = BUILD_PAD * 2 + rows.len() as i32 * BUILD_ROW;
+    if width <= 0 || area.bottom - area.top < BUILD_TOP + height + 32 {
         return Ok(false);
     }
-    BUILD_ROWS.replace(Some(rows));
+    BUILD_ROWS.replace(rows);
     unsafe {
         SetWindowPos(
             build_overlay,
@@ -565,13 +654,15 @@ unsafe fn show_build(build_overlay: HWND, game: HWND, rows: [BuildLine; 5]) -> R
             area.right - width - 16,
             area.top + BUILD_TOP,
             width,
-            BUILD_HEIGHT,
+            height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )?;
         report_visibility(build_overlay);
         let _ = InvalidateRect(Some(build_overlay), None, false);
     }
-    println!("Build panel shown.");
+    if !was_shown {
+        println!("Build panel shown.");
+    }
     Ok(true)
 }
 
@@ -667,11 +758,7 @@ unsafe extern "system" fn window_proc(
         if BUILD_HWND.get() == Some(hwnd) {
             let mut area = RECT::default();
             if GetClientRect(hwnd, &mut area).is_ok() {
-                BUILD_ROWS.with_borrow_mut(|rows| {
-                    if let Some(rows) = rows {
-                        draw_build(dc, &area, rows);
-                    }
-                });
+                BUILD_ROWS.with_borrow_mut(|rows| draw_build(dc, &area, rows));
             }
         } else {
             BADGES.with_borrow_mut(|badges| {
@@ -754,7 +841,7 @@ unsafe extern "system" fn window_proc(
                             center,
                             half_width,
                             HEADER_HEIGHT + HINT_TOP,
-                            build.icons,
+                            &build.icons,
                         );
                     } else if let Some(hint) = hint {
                         draw_chip(dc, hint, center, half_width, HEADER_HEIGHT + HINT_TOP);
@@ -772,26 +859,30 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-unsafe fn draw_build(dc: HDC, area: &RECT, rows: &mut [BuildLine; 5]) {
+unsafe fn draw_build(dc: HDC, area: &RECT, rows: &mut [BuildLine]) {
+    if rows.is_empty() {
+        return;
+    }
+    let last = rows.len() - 1;
     unsafe {
         rounded_plate(dc, area, COLORREF(0x00645748));
         for (index, row) in rows.iter_mut().enumerate() {
-            let top = 12 + index as i32 * 24;
+            let top = BUILD_PAD + index as i32 * BUILD_ROW;
             let mut rect = RECT {
                 left: 16,
                 right: area.right - 16,
                 top,
-                bottom: top + 24,
+                bottom: top + BUILD_ROW,
             };
             SetTextColor(
                 dc,
                 COLORREF(match index {
                     0 => 0x007fe3ff,
-                    4 => 0x00b8aca3,
+                    _ if index == last => 0x00b8aca3,
                     _ => 0x00f5f2ed,
                 }),
             );
-            draw_row_icons(dc, &mut rect, row.icons);
+            draw_row_icons(dc, &mut rect, &row.icons);
             DrawTextW(
                 dc,
                 &mut row.text,
@@ -803,7 +894,7 @@ unsafe fn draw_build(dc: HDC, area: &RECT, rows: &mut [BuildLine; 5]) {
 }
 
 unsafe fn draw_chip(dc: HDC, label: &mut [u16], center: i32, half_width: i32, top: i32) {
-    unsafe { draw_item_chip(dc, label, center, half_width, top, [None; 2]) }
+    unsafe { draw_item_chip(dc, label, center, half_width, top, &[]) }
 }
 
 unsafe fn draw_item_chip(
@@ -812,7 +903,7 @@ unsafe fn draw_item_chip(
     center: i32,
     half_width: i32,
     top: i32,
-    icons: [Option<icons::Icon>; 2],
+    icons: &[(icons::Icon, bool)],
 ) {
     unsafe {
         let mut rect = RECT {
@@ -835,13 +926,27 @@ unsafe fn draw_item_chip(
     }
 }
 
-fn draw_row_icons(dc: HDC, rect: &mut RECT, icons: [Option<icons::Icon>; 2]) {
+/// Draws item icons at the start of a row; items you already hold get a green frame.
+fn draw_row_icons(dc: HDC, rect: &mut RECT, icons: &[(icons::Icon, bool)]) {
     if rect.right - rect.left < 100 {
         return;
     }
     let y = rect.top + (rect.bottom - rect.top - icons::SIZE) / 2;
-    for icon in icons.into_iter().flatten() {
+    for &(icon, held) in icons {
         icons::draw(dc, rect.left, y, icon);
+        if held {
+            let frame = RECT {
+                left: rect.left - 1,
+                top: y - 1,
+                right: rect.left + icons::SIZE + 1,
+                bottom: y + icons::SIZE + 1,
+            };
+            unsafe {
+                let brush = CreateSolidBrush(COLORREF(0x0050d070));
+                FrameRect(dc, &frame, brush);
+                let _ = DeleteObject(brush.into());
+            }
+        }
         rect.left += icons::SIZE + 4;
     }
 }

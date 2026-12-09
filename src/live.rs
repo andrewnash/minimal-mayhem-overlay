@@ -5,13 +5,18 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use crate::tiers::Dataset;
+use crate::{builds::Loadout, tiers::Dataset};
 
 pub fn champion(data: &Dataset) -> Option<&str> {
-    champion_from_response(data, &read_game()?)
+    snapshot(data).map(|(champion, _)| champion)
 }
 
-fn champion_from_response<'a>(data: &'a Dataset, response: &[u8]) -> Option<&'a str> {
+/// The local player's champion, items, and the enemy team's champions.
+pub fn snapshot(data: &Dataset) -> Option<(&str, Loadout)> {
+    snapshot_from_response(data, &read_game()?)
+}
+
+fn snapshot_from_response<'a>(data: &'a Dataset, response: &[u8]) -> Option<(&'a str, Loadout)> {
     let game: Game = serde_json::from_slice(response).ok()?;
     let active = &game.active_player;
     let active_id = active.riot_id.as_deref().filter(|id| !id.is_empty());
@@ -33,6 +38,18 @@ fn champion_from_response<'a>(data: &'a Dataset, response: &[u8]) -> Option<&'a 
             })
         })?;
 
+    let champion = champion_key(data, player)?;
+    let enemies = game
+        .all_players
+        .iter()
+        .filter(|other| other.team.is_some() && player.team.is_some() && other.team != player.team)
+        .filter_map(|other| champion_key(data, other).map(str::to_string))
+        .collect();
+    let items = player.items.iter().map(|item| item.item_id).collect();
+    Some((champion, Loadout { items, enemies }))
+}
+
+fn champion_key<'a>(data: &'a Dataset, player: &Player) -> Option<&'a str> {
     let raw_key = player
         .raw_champion_name
         .as_deref()
@@ -64,6 +81,15 @@ struct Player {
     summoner_name: Option<String>,
     champion_name: Option<String>,
     raw_champion_name: Option<String>,
+    team: Option<String>,
+    #[serde(default)]
+    items: Vec<LiveItem>,
+}
+
+#[derive(Deserialize)]
+struct LiveItem {
+    #[serde(rename = "itemID")]
+    item_id: u32,
 }
 
 struct Handle(*mut c_void);
@@ -165,11 +191,16 @@ mod tests {
             "allPlayers":[
                 {"summonerName":"Local","rawChampionName":"game_character_displayname_Ashe"},
                 {"riotId":"Other#NA1","summonerName":"Local","rawChampionName":"game_character_displayname_Gwen"},
-                {"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Lucian"}
+                {"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Lucian","team":"ORDER",
+                 "items":[{"itemID":123430,"displayName":"Rite of Ruin"},{"itemID":3006}]},
+                {"riotId":"Enemy#NA1","rawChampionName":"game_character_displayname_Lux","team":"CHAOS"}
             ]
         }"#;
-        assert_eq!(champion_from_response(&data, response), Some("lucian"));
-        assert_eq!(champion_from_response(&data, b"{}"), None);
+        let (champion, loadout) = snapshot_from_response(&data, response).unwrap();
+        assert_eq!(champion, "lucian");
+        assert_eq!(loadout.items, [123430, 3006]);
+        assert_eq!(loadout.enemies, ["lux"]);
+        assert!(snapshot_from_response(&data, b"{}").is_none());
     }
 
     #[test]
@@ -179,6 +210,8 @@ mod tests {
             "activePlayer":{"summonerName":"Local"},
             "allPlayers":[{"summonerName":"Local","championName":"Wukong"}]
         }"#;
-        assert_eq!(champion_from_response(&data, response), Some("monkeyking"));
+        let (champion, loadout) = snapshot_from_response(&data, response).unwrap();
+        assert_eq!(champion, "monkeyking");
+        assert!(loadout.items.is_empty() && loadout.enemies.is_empty());
     }
 }

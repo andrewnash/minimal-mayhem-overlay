@@ -15,7 +15,6 @@ pub struct Dataset {
 #[derive(Deserialize)]
 pub struct Champion {
     pub name: String,
-    pub role: String,
 }
 
 #[derive(Deserialize)]
