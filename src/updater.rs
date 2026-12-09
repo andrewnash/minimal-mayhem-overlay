@@ -678,10 +678,11 @@ pub fn build_augments_json(
                 );
             }
             if !picked.is_empty() {
+                let baseline_win = high_hero.map_or(overall_win, |(win, _)| win);
                 champion_augments.insert(
                     key.clone(),
                     ChampionAugments {
-                        win: round_to(overall_win, 1e4),
+                        win: round_to(baseline_win, 1e4),
                         augments: picked,
                     },
                 );
@@ -965,7 +966,11 @@ pub fn build_builds_json(
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .map(|id| id.as_str().and_then(|id| book.add(id)))
+                .map(|id| match id {
+                    Value::String(id) => book.add(id),
+                    Value::Number(id) => book.add(&id.to_string()),
+                    _ => None,
+                })
                 .collect();
             let (true, Some(played), Some(win)) = (
                 keys.len() == 3 && keys.iter().all(Option::is_some),
