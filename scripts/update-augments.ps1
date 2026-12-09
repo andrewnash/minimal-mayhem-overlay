@@ -77,6 +77,73 @@ $championRows = foreach ($champion in ($champions.data.PSObject.Properties | Sor
     $entry = [ordered]@{ name = $champion.Value.name; role = $champion.Value.tags[0] }
     '    "' + $champion.Name.ToLowerInvariant() + '": ' + (ConvertTo-Json -InputObject $entry -Compress)
 }
+# Per-champion augment win rates from AramHex (Chinese servers, CC BY-NC 4.0). The top-5% band is
+# preferred; the overall table fills in augments the band has too few games for.
+$aramHexRepo = 'https://raw.githubusercontent.com/czgreat/aramhex-data/main'
+$latest = Invoke-RestMethod "$aramHexRepo/latest.json" -TimeoutSec 30
+if ($latest.path -cnotmatch '^patches/\d{2}\.\d{1,2}/normal$' -or $latest.patch.Split('.')[1] -ne $minor) {
+    throw "AramHex data ($($latest.patch)) does not match ARAM Mayhem patch $sourcePatch"
+}
+$aramHex = "$aramHexRepo/$($latest.path)"
+function Get-AramHex([string] $Name) { Invoke-RestMethod "$aramHex/$Name" -TimeoutSec 120 }
+function Get-Member($Table, [string] $Key) {
+    $property = $Table.PSObject.Properties[$Key]
+    if ($property) { $property.Value }
+}
+$aramNames = Get-AramHex 'augments.json'
+$highHeroes = Get-AramHex 'bands/high/heroes.json'
+$highAugments = Get-AramHex 'bands/high/hero_augments.json'
+$allHeroes = Get-AramHex 'heroes.json'
+$allAugments = Get-AramHex 'hero_augments.json'
+
+# AramHex numeric IDs map to arammayhem.com IDs through their unique rarity and Chinese name.
+$nameGroups = $aramNames.PSObject.Properties | Group-Object { "$($_.Value.rarity)|$($_.Value.name)" } -AsHashTable -AsString
+$idMap = @{}
+$claimed = @{}
+foreach ($row in $export.rows) {
+    if (-not $active.ContainsKey($row.augmentId) -or -not $row.name.'zh-CN') { continue }
+    $matchesByName = @($nameGroups["$($row.rarity)|$($row.name.'zh-CN')"])
+    if ($matchesByName.Count -ne 1 -or -not $matchesByName[0]) { continue }
+    $aramId = $matchesByName[0].Name
+    if ($claimed.ContainsKey($aramId)) { $idMap.Remove($aramId); continue }
+    $claimed[$aramId] = $true
+    $idMap[$aramId] = $row.augmentId
+}
+
+$championAugments = [ordered]@{}
+$statCount = 0
+foreach ($champion in ($champions.data.PSObject.Properties | Sort-Object Name)) {
+    $hero = [string]$champion.Value.key
+    $overall = Get-Member $allHeroes $hero
+    $high = Get-Member $highHeroes $hero
+    $useHigh = $high -and $high.games -ge 5000
+    $baseline = if ($useHigh) { $high } else { $overall }
+    if (-not $baseline -or $baseline.games -le 0) { continue }
+    $highPicks = if ($useHigh) { Get-Member $highAugments $hero }
+    $allPicks = Get-Member $allAugments $hero
+    $entries = [ordered]@{}
+    foreach ($aramId in ($idMap.Keys | Sort-Object { $idMap[$_] })) {
+        $stat = Get-Member $highPicks $aramId
+        $reference = $high
+        if (-not ($stat -and $stat.games -ge 300 -and -not $stat.low_sample)) {
+            $stat = Get-Member $allPicks $aramId
+            $reference = $overall
+            if (-not ($overall -and $stat -and $stat.games -ge 1000 -and -not $stat.low_sample)) { continue }
+        }
+        $delta = [math]::Round(($stat.win_rate - $reference.win_rate) * 100.0, 1)
+        $entries[$idMap[$aramId]] = @($delta, [int]$stat.games)
+    }
+    if (-not $entries.Count) { continue }
+    $statCount += $entries.Count
+    $championAugments[$champion.Name.ToLowerInvariant()] = [ordered]@{
+        win = [math]::Round([double]$baseline.win_rate, 4)
+        augments = $entries
+    }
+}
+if ($championAugments.Count -lt 150) { throw "Only $($championAugments.Count) champions had AramHex augment data." }
+$championAugmentRows = foreach ($champion in $championAugments.Keys) {
+    '    "' + $champion + '": ' + (ConvertTo-Json -InputObject $championAugments[$champion] -Compress -Depth 4)
+}
 $json = @"
 {
   "patch": "$sourcePatch",
@@ -89,6 +156,9 @@ $($hintRows -join ",`n")
   },
   "champions": {
 $($championRows -join ",`n")
+  },
+  "champion_augments": {
+$($championAugmentRows -join ",`n")
   }
 }
 "@
@@ -101,4 +171,4 @@ try {
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp }
 }
 
-Write-Output "Patch $sourcePatch ($statsDate): wrote $($augments.Count) augments and combo hints for $($comboHints.Count) champions"
+Write-Output "Patch $sourcePatch ($statsDate): wrote $($augments.Count) augments and combo hints for $($comboHints.Count) champions, and $statCount per-champion augment win rates across $($championAugments.Count) champions (AramHex $($latest.patch), $($idMap.Count) matched augments)"
