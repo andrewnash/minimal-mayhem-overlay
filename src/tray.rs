@@ -15,7 +15,7 @@ use windows::{
                 HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
                 RegSetKeyValueW,
             },
-            Threading::CreateMutexW,
+            Threading::{CreateMutexW, GetCurrentThreadId},
         },
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -30,12 +30,16 @@ const RUN_VALUE: PCWSTR = w!("MinimalMayhemOverlay");
 const CALLBACK: u32 = WM_APP + 1;
 /// Posted by a second launch so the running copy can say where it is.
 const ALREADY_RUNNING: u32 = WM_APP + 2;
+/// Posted to the thread that created the tray when "Refresh patch data" is chosen.
+pub const REFRESH_DATA: u32 = WM_APP + 3;
 const MENU_STARTUP: usize = 1;
 const MENU_LOGS: usize = 2;
 const MENU_QUIT: usize = 3;
+const MENU_REFRESH: usize = 4;
 static ICON: &[u8] = include_bytes!("../assets/icon.ico");
 
 thread_local! {
+    static UI_THREAD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static ICON_DATA: RefCell<Option<NOTIFYICONDATAW>> = const { RefCell::new(None) };
     static TITLE: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -128,6 +132,8 @@ impl Tray {
                 Some(instance),
                 None,
             )?;
+            // `Tray::new` runs on the thread that pumps messages, which receives the menu's posts.
+            UI_THREAD.set(GetCurrentThreadId());
             TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
             TITLE.replace(title.encode_utf16().chain([0]).collect());
             let mut data = NOTIFYICONDATAW {
@@ -275,6 +281,7 @@ unsafe fn show_menu(hwnd: HWND) {
             MENU_STARTUP,
             w!("Start with Windows"),
         );
+        let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, w!("Refresh patch data"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_LOGS, w!("Open log folder"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
@@ -296,6 +303,9 @@ unsafe fn show_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         match choice {
             MENU_STARTUP => set_startup(!startup),
+            MENU_REFRESH => {
+                let _ = PostThreadMessageW(UI_THREAD.get(), REFRESH_DATA, WPARAM(0), LPARAM(0));
+            }
             MENU_LOGS => {
                 if let Some(dir) = data_dir() {
                     let _ = std::fs::create_dir_all(&dir);

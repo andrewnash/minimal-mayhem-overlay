@@ -64,7 +64,6 @@ pub struct Loadout {
     pub current_gold: f64,
 }
 
-#[allow(dead_code)]
 impl Loadout {
     /// True when `other` would produce the same build advice (items and enemies only), so a
     /// ticking clock or gold total doesn't force the plan to be recomputed.
@@ -80,7 +79,6 @@ impl Loadout {
 
 /// A manual build-lane choice that overrides the automatic AD/AP/Tank detection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[allow(dead_code)]
 pub enum LaneOverride {
     #[default]
     Auto,
@@ -89,7 +87,6 @@ pub enum LaneOverride {
     Tank,
 }
 
-#[allow(dead_code)]
 impl LaneOverride {
     pub fn next(self) -> Self {
         match self {
@@ -127,7 +124,6 @@ pub struct Plan<'a> {
     pub defense: Option<Defense<'a>>,
     pub boots: Option<&'a str>,
     /// One situational callout against the enemy team's healing, shields, or tanks.
-    #[allow(dead_code)]
     pub situational: Option<Situational<'a>>,
     /// How many finished legendaries the suggestions took into account.
     pub owned: usize,
@@ -135,7 +131,6 @@ pub struct Plan<'a> {
 }
 
 /// A single compact ARAM callout such as "Vs Healing" with the items that answer it.
-#[allow(dead_code)]
 pub struct Situational<'a> {
     pub label: &'static str,
     pub items: Vec<&'a str>,
@@ -378,7 +373,6 @@ impl Builds {
     }
 
     /// Load `builds.json` from `override_dir` when present and valid, else the bundled dataset.
-    #[allow(dead_code)]
     pub fn load_with_override(override_dir: Option<&Path>) -> Self {
         override_dir
             .and_then(|dir| std::fs::read_to_string(dir.join("builds.json")).ok())

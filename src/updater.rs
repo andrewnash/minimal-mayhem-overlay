@@ -7,9 +7,6 @@
 //!
 //! `refresh_patch_data` blocks (it performs a dozen downloads), so call it from a worker thread.
 
-// Nothing calls into this module until the tray/app wiring lands.
-#![allow(dead_code)]
-
 use crate::{builds::Builds, tiers::Dataset};
 use serde::Serialize;
 use serde_json::Value;
@@ -1072,6 +1069,17 @@ pub fn refresh_patch_data() -> std::result::Result<RefreshReport, String> {
     let (augments, builds) = download_and_build()?;
     atomic_write(&dir.join(AUGMENTS_FILE), augments.json.as_bytes())?;
     atomic_write(&dir.join(BUILDS_FILE), builds.json.as_bytes())?;
+    println!(
+        "Wrote patch {} ({} augments, {} champions, AramHex {}) and builds from AramHex {} ({} champions, {} items) to {}",
+        augments.patch,
+        augments.augments,
+        augments.champions,
+        augments.source_patch,
+        builds.source_patch,
+        builds.champions,
+        builds.items,
+        dir.display()
+    );
     Ok(RefreshReport {
         patch: augments.patch,
         stats_date: augments.stats_date,
@@ -1382,13 +1390,14 @@ mod tests {
             serde_json::from_str(&build_augments_json(&augment_sources(&a), 3).unwrap().json)
                 .unwrap();
         let picks = &doc["champion_augments"];
-        // sil: high band qualifies (400 games), +6 points over the high-band hero win rate (0.52).
+        // sil: high band qualifies (400 games), +6 points over the high-band hero win rate (0.52),
+        // which is also the baseline `win` reported for the champion.
         // gld: high band is too small (299) and overall too (999): dropped. pri: low sample.
         // fresh: high band is low sample, so overall applies: 0.45 - 0.5 = -5 points.
         // twin_a/b share a name, so they cannot be matched to a numeric id.
         assert_eq!(
             picks["ahri"],
-            json!({"win": 0.5, "augments": {"sil": [6.0, 400], "fresh": [-5.0, 2000]}})
+            json!({"win": 0.52, "augments": {"sil": [6.0, 400], "fresh": [-5.0, 2000]}})
         );
         // The high band has too few hero games (100 < 5000): overall data is used.
         assert_eq!(

@@ -116,14 +116,13 @@ fn normalize(text: &str) -> String {
 }
 
 impl Dataset {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn load() -> Self {
         Self::load_with_override(None)
     }
 
     /// Loads `augments.json` from `override_dir` when it holds a valid dataset, otherwise the
     /// bundled copy.
-    #[allow(dead_code)]
     pub fn load_with_override(override_dir: Option<&Path>) -> Self {
         override_dir
             .and_then(|dir| std::fs::read(dir.join("augments.json")).ok())
@@ -135,7 +134,6 @@ impl Dataset {
             })
     }
 
-    #[allow(dead_code)]
     pub fn champion_stats(&self, champion: &str, card: CardStats) -> Option<ChampionAugmentStats> {
         let id = &self.augments.get(card.augment_index)?.id;
         let &(win_delta, games) = self.champion_augments.get(champion)?.augments.get(id)?;
@@ -155,7 +153,6 @@ impl Dataset {
 
     /// Picks the best offered card and flags offers where every recognized card underperforms
     /// for this champion. `None` entries are cards that could not be recognized.
-    #[allow(dead_code)]
     pub fn evaluate_offer(
         &self,
         champion: Option<&str>,
@@ -206,7 +203,6 @@ impl Dataset {
     }
 
     /// Items worth planning around for augments that change how a build scales.
-    #[allow(dead_code)]
     pub fn augment_item_hint(
         &self,
         card: CardStats,

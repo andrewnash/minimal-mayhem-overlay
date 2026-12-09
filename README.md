@@ -5,8 +5,15 @@ notification area and, when an augment offer opens, reads the card
 titles (three, or four when an effect adds a choice) and displays each card's
 **S–D tier**, **overall pick rate**, **pick-rate rank within its rarity**, and
 the change since the previous published patch in percentage points (pp).
-The rounded badges sit inside the lower part of each card. They are
-click-through and hide when the offer closes or League loses focus.
+When your champion is known, each badge instead shows **that champion's own
+win-rate change** with the augment (in pp versus the champion's baseline, with the
+sample size), graded S–D against the champion, and the best card gets a gold
+**★ BEST** border. If every recognized card loses win rate for your champion, the
+header turns red and says **REROLL**. Augments that reshape a build (Jeweled
+Gauntlet, Tank Engine, Steel Your Heart and similar) list the items to plan
+around. The rounded badges sit inside the lower part of each card. They are
+click-through and stay up for as long as the offer is open, and hide when it
+closes or League loses focus.
 
 ## Previews
 
@@ -37,15 +44,35 @@ build tools. The app uses Windows' English OCR capability.
 
 The app has no window. It sits in the notification area (you may need to
 pin it from the **^** overflow). Right-click its icon to toggle **Start with
-Windows**, open the log folder, or quit. Outside a game it checks once a
-second whether League is focused and otherwise sleeps. It uses no measurable
-CPU and about 2 MB of private memory. The F8 shortcuts are only registered
-while League is focused, so other apps keep them the rest of the time.
-Launching it again while it runs just shows a notice. Output goes to
+Windows**, **Refresh patch data**, open the log folder, or quit. Launching it
+again while it runs just shows a notice. Output goes to
 `%LOCALAPPDATA%\MinimalMayhemOverlay\overlay.log`.
 
-**F8** (or **Ctrl+Shift+M**) rescans the cards by hand, for example after a
-reroll the overlay missed. **Ctrl+Shift+F8** quits.
+### Shortcuts
+
+All shortcuts are real Windows hotkeys registered only while League is focused,
+so other apps keep them the rest of the time.
+
+| Shortcut | Action |
+| --- | --- |
+| **F8** or **Ctrl+Shift+M** | Rescan the cards by hand, for example after a reroll the overlay missed |
+| **Shift+F8** | Details: data patch, stats date, and global rank movement |
+| **Alt+F8** | Switch the build panel between compact and expanded, and reread your items |
+| **Ctrl+Alt+F8** | Cycle the build lane: Auto → AD → AP → Tank |
+| **Ctrl+F8** | Show or hide the build panel and the augment item chips |
+| **Ctrl+Shift+F8** | Quit |
+
+### Performance
+
+Nothing polls while you are not in a game. A Windows foreground-window event hook
+tells the app when League gains or loses focus, and every shortcut is a
+`RegisterHotKey` hotkey, so the UI thread sleeps in `GetMessage` and the single
+background worker sleeps on a condition variable: **0% CPU** and no wakeups
+outside the League window. When League loses focus the badges and build panel hide
+immediately. While League is focused the worker captures one thin strip every
+200 ms, skips OCR unless the card pixels changed, and reads the Live Client Data
+API every 3 seconds. Clean offers and rerolls write nothing to disk; only
+misread cards are saved as samples.
 
 The overlay detects your champion from League's local Live Client Data API. To override detection,
 launch with `--champion Lucian` using the Riot champion key (for example,
@@ -80,9 +107,17 @@ champion's item build from ARAM Mayhem statistics, and it follows what you buy:
 - **Boots.** The best boots until you buy some, switching to Mercury's Treads
   or Plated Steelcaps against a heavy AP or AD team.
 
+- **Vs Healing / Vs Shields / Vs Tanks.** One extra callout when the enemy team
+  stacks healing, shields or tanks, with the items that answer it.
+
 The panel rereads your items and the enemy team's items from League's loopback
-endpoint every 3 seconds while League is focused. **Alt+F8** re-detects your
-champion. **Ctrl+F8** hides or shows the panel and the item pairing chips.
+endpoint every 3 seconds while League is focused. It is the full panel while you can
+shop (the first 45 seconds, or while dead or you own no items) and shrinks to a
+one-line pill during combat, such as `Next: Infinity Edge  ·  Vs 4 AP  ·  Alt+F8`.
+**Alt+F8** flips between the two (until your next death or respawn).
+**Ctrl+Alt+F8** forces the AD, AP or Tank lane when the automatic choice is wrong,
+shown as `[AD]` before the header; it resets to Auto in each new game.
+**Ctrl+F8** hides or shows the panel and the item pairing chips.
 Champion and item names come from
 [Riot Data Dragon](https://developer.riotgames.com/docs/lol#data-dragon), with
 bundled Data Dragon icons. Enemy damage types are inferred from their live items
@@ -129,7 +164,8 @@ for the result). To help debug misreads, each new offer's title crops and OCR
 text are saved under `%LOCALAPPDATA%\MinimalMayhemOverlay\samples`. Only the
 newest 600 files are kept. Delete that folder at any time. The app waits for
 Windows messages while idle. Champion and item detection read League's loopback
-endpoint while League is focused. The overlay makes no internet requests. It captures the title regions
+endpoint while League is focused. The overlay makes no internet requests unless you
+choose **Refresh patch data** from the tray menu. It captures the title regions
 with Win32 GDI, calls Windows OCR through the Rust `windows` crate, and matches
 the recognized text to augment names with `strsim`.
 
@@ -145,8 +181,17 @@ active augment row with a published pick rate.
 
 ## Refresh patch data
 
-Once arammayhem.com publishes the new patch export, run these commands from the
-repository root using PowerShell 7 and Rust:
+**From the tray (no rebuild).** Right-click the tray icon and choose **Refresh patch
+data**. The app downloads the latest ARAM Mayhem statistics over HTTPS in the
+background, validates them, and writes `augments.json` and `builds.json` to
+`%LOCALAPPDATA%\MinimalMayhemOverlay\data`. The new data is applied immediately, even
+mid-game, and a notification reports the patch and counts (or the error; nothing is
+written unless every download validated). Those files override the bundled data on
+every launch, and a corrupt override falls back to the bundled copy. Delete the
+`data` folder to return to the bundled snapshot.
+
+**From source.** Once arammayhem.com publishes the new patch export, run these
+commands from the repository root using PowerShell 7 and Rust:
 
 ```powershell
 pwsh -NoProfile -File scripts/update-augments.ps1

@@ -12,7 +12,6 @@ use crate::{
 
 /// Result of one [`LiveClient::poll`].
 #[derive(Debug, PartialEq)]
-#[allow(dead_code)]
 pub enum PollSnapshot<'a> {
     /// The Live Client response is byte-identical to the previous successful one.
     Unchanged,
@@ -24,7 +23,6 @@ pub enum PollSnapshot<'a> {
 
 /// Live Client Data API poller that keeps its WinHTTP session and connection open between polls.
 #[derive(Default)]
-#[allow(dead_code)]
 pub struct LiveClient {
     // Declared before `session` so the connection closes first.
     connection: Option<Handle>,
@@ -32,7 +30,6 @@ pub struct LiveClient {
     last_raw: Vec<u8>,
 }
 
-#[allow(dead_code)]
 impl LiveClient {
     pub fn new() -> Self {
         Self::default()
@@ -116,15 +113,6 @@ impl LiveClient {
             }
         }
     }
-}
-
-pub fn champion(data: &Dataset) -> Option<&str> {
-    snapshot(data).map(|(champion, _)| champion)
-}
-
-/// The local player's champion, items, enemy team, and live game state.
-pub fn snapshot(data: &Dataset) -> Option<(&str, Loadout)> {
-    snapshot_from_response(data, &LiveClient::new().fetch()?)
 }
 
 fn snapshot_from_response<'a>(data: &'a Dataset, response: &[u8]) -> Option<(&'a str, Loadout)> {

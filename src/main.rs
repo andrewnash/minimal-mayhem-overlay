@@ -11,6 +11,13 @@ mod updater;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
+    ffi::c_void,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -19,14 +26,15 @@ use windows::{
         Graphics::Gdi::*,
         System::{
             LibraryLoader::GetModuleHandleW,
+            Threading::GetCurrentThreadId,
             WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
         },
         UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-                RegisterHotKey, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_F8, VK_M, VK_MENU,
-                VK_SHIFT,
+                HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+                UnregisterHotKey, VIRTUAL_KEY, VK_F8, VK_M,
             },
             WindowsAndMessaging::*,
         },
@@ -38,22 +46,28 @@ const SCAN: i32 = 1;
 const QUIT: i32 = 2;
 const DETAILS: i32 = 3;
 const TOGGLE_BUILDS: i32 = 4;
-const SHOW_BUILD: i32 = 5;
-/// Not a hotkey: the timer found the augment offer on screen.
-const AUTO: i32 = 6;
-const AUTO_POLL: Duration = Duration::from_millis(1000);
-/// Key polling while League is focused, and the slow check for League otherwise.
-const ACTIVE_TICK: u32 = 25;
-const IDLE_TICK: u32 = 1000;
-const CHAMPION_RETRY: Duration = Duration::from_secs(5);
-/// How often the build panel rereads your items and the enemy team while League is focused.
-const LOADOUT_POLL: Duration = Duration::from_secs(3);
+const TOGGLE_COMPACT: i32 = 5;
+const CYCLE_LANE: i32 = 6;
+const SCAN_ALT: i32 = 7;
+/// Posted to the UI thread by the foreground-window hook.
+const WM_FOCUS_CHANGED: u32 = WM_APP + 4;
+/// Posted to the UI thread whenever the worker queues an event.
+const WM_WORKER_EVENT: u32 = WM_APP + 5;
+/// How often the worker looks for an augment offer while League is focused.
+const OFFER_TICK: Duration = Duration::from_millis(200);
+/// How often the worker rereads your items and the enemy team while League is focused, and how
+/// soon it retries while no champion is known yet.
+const LIVE_POLL: Duration = Duration::from_secs(3);
+const LIVE_RETRY: Duration = Duration::from_secs(2);
+/// How long the "No augment cards found" notice stays up.
+const EMPTY_NOTICE_MS: u32 = 4000;
 /// Minimum time between saved scan samples, and the most sample files kept on disk.
 const SAMPLE_GAP: Duration = Duration::from_secs(2);
 const MAX_SAMPLE_FILES: usize = 600;
 /// Below League's top-right score and timer readout.
 const BUILD_TOP: i32 = 80;
 const BUILD_WIDTH: i32 = 640;
+const BUILD_COMPACT_WIDTH: i32 = 460;
 const BUILD_ROW: i32 = 24;
 const BUILD_PAD: i32 = 12;
 const BADGE_HEIGHT: i32 = 34;
@@ -64,22 +78,58 @@ const HEADER_HEIGHT: i32 = CHAMPION_TOP + HINT_HEIGHT + 3;
 /// Inside each card's empty lower area, clear of the text and the reroll tabs below the cards.
 const BADGE_CENTER_Y_PERCENT: i32 = 60;
 const COLOR_KEY: COLORREF = COLORREF(0x00ff00ff);
+const PLATE_BORDER: COLORREF = COLORREF(0x00645748);
+const TEXT_COLOR: COLORREF = COLORREF(0x00f5f2ed);
+const BEST_BORDER: COLORREF = COLORREF(0x004fd7ff);
+const REROLL_BORDER: COLORREF = COLORREF(0x004a5cff);
+const REROLL_TEXT: COLORREF = COLORREF(0x00a0b4ff);
+
+const OCR_HELP: &str = "Windows English OCR could not start. Add English (United States) in Settings > Time & language > Language & region.";
 
 thread_local! {
     static BADGES: RefCell<Vec<Badge>> = const { RefCell::new(Vec::new()) };
-    static HEADER: RefCell<Option<Vec<u16>>> = const { RefCell::new(None) };
+    static HEADER: RefCell<Option<Header>> = const { RefCell::new(None) };
     static SHOW_BUILDS: Cell<bool> = const { Cell::new(true) };
     static BUILD_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
     static BUILD_ROWS: RefCell<Vec<BuildLine>> = const { RefCell::new(Vec::new()) };
 }
 
-#[derive(Default)]
+struct Header {
+    text: Vec<u16>,
+    border: COLORREF,
+    border_width: i32,
+    color: COLORREF,
+}
+
+impl Header {
+    fn plain(text: String) -> Self {
+        Self {
+            text: text.encode_utf16().collect(),
+            border: PLATE_BORDER,
+            border_width: 1,
+            color: TEXT_COLOR,
+        }
+    }
+
+    fn reroll() -> Self {
+        Self {
+            text: "REROLL  ·  all cards negative WR".encode_utf16().collect(),
+            border: REROLL_BORDER,
+            border_width: 2,
+            color: REROLL_TEXT,
+        }
+    }
+}
+
 struct Badge {
     center: i32,
-    stats: Option<tiers::CardStats>,
+    /// `None` when the card title could not be matched.
+    grade: Option<char>,
+    label: Vec<u16>,
     hint: Option<Vec<u16>>,
     build_hint: Option<BuildLine>,
     champion_pick: Option<Vec<u16>>,
+    is_best: bool,
 }
 
 struct BuildLine {
@@ -106,6 +156,299 @@ impl BuildLine {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Worker thread
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManualScan {
+    Normal,
+    Details,
+}
+
+/// Sent from the worker (and the refresh thread) to the UI thread.
+enum WorkerEvent {
+    Offer {
+        /// Dataset generation the cards were recognized against.
+        generation: u64,
+        count: usize,
+        cards: Vec<Option<tiers::CardStats>>,
+        manual: bool,
+        details: bool,
+    },
+    OfferClosed,
+    LiveUpdated {
+        champion: String,
+        loadout: builds::Loadout,
+    },
+    DataReloaded(
+        std::result::Result<
+            (
+                updater::RefreshReport,
+                Arc<tiers::Dataset>,
+                Arc<builds::Builds>,
+            ),
+            String,
+        >,
+    ),
+}
+
+/// What the UI thread tells the worker. While `focused_game` is `None` the worker sleeps on the
+/// condition variable and uses no CPU.
+struct WorkerControl {
+    focused_game: Option<usize>,
+    stop: bool,
+    manual: Option<ManualScan>,
+    force_live_poll: bool,
+    reset_scanner: bool,
+    generation: u64,
+    data: Arc<tiers::Dataset>,
+    tiers: Arc<tiers::Tiers>,
+}
+
+struct Shared {
+    control: Mutex<WorkerControl>,
+    wake: Condvar,
+    events: Mutex<VecDeque<WorkerEvent>>,
+    ui_thread: u32,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Shared {
+    fn control(&self) -> MutexGuard<'_, WorkerControl> {
+        lock(&self.control)
+    }
+
+    /// Changes the worker's instructions and wakes it.
+    fn update(&self, change: impl FnOnce(&mut WorkerControl)) {
+        change(&mut self.control());
+        self.wake.notify_all();
+    }
+
+    /// Queues an event and wakes the UI thread's message loop.
+    fn post(&self, event: WorkerEvent) {
+        lock(&self.events).push_back(event);
+        let _ =
+            unsafe { PostThreadMessageW(self.ui_thread, WM_WORKER_EVENT, WPARAM(0), LPARAM(0)) };
+    }
+
+    fn take_events(&self) -> VecDeque<WorkerEvent> {
+        std::mem::take(&mut *lock(&self.events))
+    }
+}
+
+struct Job {
+    game: usize,
+    manual: Option<ManualScan>,
+    force_live: bool,
+    reset_scanner: bool,
+    generation: u64,
+    data: Arc<tiers::Dataset>,
+    tiers: Arc<tiers::Tiers>,
+}
+
+/// Starts the worker and waits for it to report that Windows OCR works. The OCR engine is created
+/// on the worker's own multithreaded apartment so it never crosses threads.
+fn spawn_worker(shared: &Arc<Shared>) -> std::result::Result<String, String> {
+    let (ready, started) = mpsc::sync_channel(1);
+    let shared = Arc::clone(shared);
+    std::thread::Builder::new()
+        .name("overlay-worker".into())
+        .spawn(move || {
+            let setup = (|| -> Result<(scan::Scanner, String)> {
+                unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
+                let engine = scan::english_ocr()?;
+                let language = engine.RecognizerLanguage()?.LanguageTag()?.to_string();
+                Ok((scan::Scanner::new(engine), language))
+            })();
+            match setup {
+                Ok((scanner, language)) => {
+                    let _ = ready.send(Ok(language));
+                    worker_main(&shared, scanner);
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error.to_string()));
+                }
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    started
+        .recv()
+        .map_err(|_| "the worker thread stopped while starting".to_string())?
+}
+
+fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
+    let mut live = live::LiveClient::new();
+    let mut session: Option<usize> = None;
+    let mut last_live: Option<Instant> = None;
+    let mut champion_known = false;
+    let mut last_saved: Option<Instant> = None;
+    let mut last_error = String::new();
+    loop {
+        let job = {
+            let mut control = shared.control();
+            let game = loop {
+                if control.stop {
+                    return;
+                }
+                let Some(game) = control.focused_game else {
+                    // League is not focused: forget everything and sleep until woken.
+                    if session.take().is_some() {
+                        scanner.reset();
+                        live.reset();
+                        last_live = None;
+                        champion_known = false;
+                    }
+                    control = shared
+                        .wake
+                        .wait(control)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                };
+                if session != Some(game)
+                    || control.manual.is_some()
+                    || control.force_live_poll
+                    || control.reset_scanner
+                {
+                    break game;
+                }
+                let (guard, timeout) = shared
+                    .wake
+                    .wait_timeout(control, OFFER_TICK)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                control = guard;
+                if timeout.timed_out() {
+                    break game;
+                }
+            };
+            Job {
+                game,
+                manual: control.manual.take(),
+                force_live: std::mem::take(&mut control.force_live_poll),
+                reset_scanner: std::mem::take(&mut control.reset_scanner),
+                generation: control.generation,
+                data: Arc::clone(&control.data),
+                tiers: Arc::clone(&control.tiers),
+            }
+        };
+
+        if session != Some(job.game) {
+            // A fresh focus: start from scratch so stale hashes never hide an open offer.
+            session = Some(job.game);
+            scanner.reset();
+            live.reset();
+            last_live = None;
+            champion_known = false;
+        }
+        if job.reset_scanner {
+            scanner.reset();
+        }
+        if job.force_live {
+            live.reset();
+            last_live = None;
+        }
+
+        let game = HWND(job.game as *mut c_void);
+        match unsafe { game_area(game) } {
+            Ok(area) => {
+                if let Some(kind) = job.manual {
+                    match scanner.force_scan(&job.tiers, area) {
+                        Ok((count, cards, samples)) => {
+                            let recognized = cards.iter().flatten().count();
+                            println!("Recognized {recognized}/{count} augment titles.");
+                            // Manual scans always keep their samples, for debugging.
+                            save_samples(&samples, &scan::describe(&samples));
+                            last_saved = Some(Instant::now());
+                            shared.post(WorkerEvent::Offer {
+                                generation: job.generation,
+                                count,
+                                cards,
+                                manual: true,
+                                details: kind == ManualScan::Details,
+                            });
+                        }
+                        Err(error) => log_once(
+                            &mut last_error,
+                            format!("Could not read card titles: {error}"),
+                        ),
+                    }
+                } else {
+                    match scanner.poll_offer(&job.tiers, area) {
+                        Ok(scan::OfferEvent::Unchanged) => {}
+                        Ok(scan::OfferEvent::Closed) => shared.post(WorkerEvent::OfferClosed),
+                        Ok(scan::OfferEvent::Updated {
+                            count,
+                            cards,
+                            samples,
+                            any_miss,
+                        }) => {
+                            let recognized = cards.iter().flatten().count();
+                            println!("Augment offer: recognized {recognized}/{count} titles.");
+                            // Clean offers cost no disk I/O; only misreads are worth keeping.
+                            if any_miss && last_saved.is_none_or(|at| at.elapsed() >= SAMPLE_GAP) {
+                                save_samples(&samples, &scan::describe(&samples));
+                                last_saved = Some(Instant::now());
+                            }
+                            shared.post(WorkerEvent::Offer {
+                                generation: job.generation,
+                                count,
+                                cards,
+                                manual: false,
+                                details: false,
+                            });
+                        }
+                        Err(error) => log_once(
+                            &mut last_error,
+                            format!("Could not read card titles: {error}"),
+                        ),
+                    }
+                }
+            }
+            Err(error) => log_once(
+                &mut last_error,
+                format!("Could not locate the League game area: {error}"),
+            ),
+        }
+
+        let wait = if champion_known {
+            LIVE_POLL
+        } else {
+            LIVE_RETRY
+        };
+        if last_live.is_none_or(|at| at.elapsed() >= wait) {
+            last_live = Some(Instant::now());
+            match live.poll(&job.data) {
+                live::PollSnapshot::Updated(champion, loadout) => {
+                    champion_known = true;
+                    shared.post(WorkerEvent::LiveUpdated {
+                        champion: champion.to_string(),
+                        loadout,
+                    });
+                }
+                live::PollSnapshot::Unchanged => {}
+                live::PollSnapshot::NoGame => champion_known = false,
+            }
+        }
+    }
+}
+
+/// Logs `message` unless it repeats the previous one, so a persistent failure does not flood the log.
+fn log_once(last: &mut String, message: String) {
+    if *last != message {
+        eprintln!("{message}");
+        *last = message;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// UI thread
+// ---------------------------------------------------------------------------------------------
+
 fn main() {
     let check_ocr = std::env::args().nth(1).as_deref() == Some("--check-ocr");
     if check_ocr {
@@ -124,38 +467,58 @@ fn main() {
     }
 }
 
+/// Removes the foreground hook when `run` returns.
+struct HookGuard(HWINEVENTHOOK);
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWinEvent(self.0) };
+    }
+}
+
 fn run(check_ocr: bool) -> Result<()> {
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-    let engine = scan::english_ocr().inspect_err(|_| {
-        let text = "Windows English OCR could not start. Add English (United States) in Settings > Time & language > Language & region.";
-        eprintln!("{text}");
-        if !check_ocr {
-            tray::alert(text);
-        }
-    })?;
     if check_ocr {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
+        let engine = scan::english_ocr().inspect_err(|_| eprintln!("{OCR_HELP}"))?;
         println!(
             "Windows OCR ready ({})",
             engine.RecognizerLanguage()?.LanguageTag()?
         );
         return Ok(());
     }
-    let data: tiers::Dataset =
-        serde_json::from_str(include_str!("../data/augments.json")).expect("bundled tier dataset");
-    let tiers = data.tiers();
-    let builds = builds::Builds::load();
+    let override_dir = updater::data_dir();
+    let data = Arc::new(tiers::Dataset::load_with_override(override_dir.as_deref()));
+    let tiers = Arc::new(data.tiers());
+    let builds = Arc::new(builds::Builds::load_with_override(override_dir.as_deref()));
     let champion_override = std::env::args()
         .skip_while(|arg| arg != "--champion")
         .nth(1)
         .map(|name| name.to_ascii_lowercase());
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        let overlay = create_overlay()?;
-        let mut scan_timer = SetTimer(None, 0, IDLE_TICK, None);
-        if scan_timer == 0 {
-            return Err(windows::core::Error::from_thread());
+        let shared = Arc::new(Shared {
+            control: Mutex::new(WorkerControl {
+                focused_game: None,
+                stop: false,
+                manual: None,
+                force_live_poll: false,
+                reset_scanner: false,
+                generation: 0,
+                data: Arc::clone(&data),
+                tiers: Arc::clone(&tiers),
+            }),
+            wake: Condvar::new(),
+            events: Mutex::new(VecDeque::new()),
+            ui_thread: GetCurrentThreadId(),
+        });
+        if let Err(error) = spawn_worker(&shared) {
+            eprintln!("{OCR_HELP} ({error})");
+            tray::alert(OCR_HELP);
+            return Ok(());
         }
-        let mut active = false;
+        let overlay = create_overlay()?;
+        let build_overlay = create_overlay()?;
+        BUILD_HWND.set(Some(build_overlay));
         // Kept alive until `run` returns; dropping it removes the tray icon.
         let tray = tray::Tray::new(&format!("Minimal Mayhem Overlay  ·  patch {}", data.patch))
             .inspect_err(|error| eprintln!("No tray icon: {error}"))
@@ -165,350 +528,660 @@ fn run(check_ocr: bool) -> Result<()> {
         {
             tray.notify(
                 "Running in the background",
-                "Badges appear on their own when an ARAM Mayhem augment offer opens. Right-click the tray icon to quit or start with Windows.",
+                "Badges appear on their own when an ARAM Mayhem augment offer opens. Right-click the tray icon to refresh patch data, quit or start with Windows.",
             );
         }
         println!(
-            "Minimal Mayhem Overlay | patch {} | augment offers detected automatically | F8 or Ctrl+Shift+M rescan | Shift+F8 details | Alt+F8 refresh build | Ctrl+F8 toggle builds | Ctrl+Shift+F8 quit",
+            "Minimal Mayhem Overlay | patch {} | augment offers detected automatically | F8 or Ctrl+Shift+M rescan | Shift+F8 details | Alt+F8 compact/expanded build | Ctrl+Alt+F8 build lane | Ctrl+F8 toggle builds | Ctrl+Shift+F8 quit",
             data.patch
         );
 
-        let build_overlay = create_overlay()?;
-        BUILD_HWND.set(Some(build_overlay));
-        let mut displayed = None;
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_hook),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if hook.0.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let _hook = HookGuard(hook);
+
+        let mut app = App {
+            shared,
+            overlay,
+            build_overlay,
+            tray,
+            refreshing: Arc::new(AtomicBool::new(false)),
+            data,
+            tiers,
+            builds,
+            champion: champion_override.clone(),
+            champion_override,
+            game: None,
+            last_game: None,
+            loadout: builds::Loadout::default(),
+            lane: builds::LaneOverride::Auto,
+            compact_override: None,
+            build_shown: false,
+            rendered: None,
+            last_offer: None,
+            offer_shown: false,
+            hotkeys_on: false,
+            generation: 0,
+        };
+        // League may already be focused at launch.
+        app.sync_focus();
+
         let mut message = MSG::default();
-        let mut scan_held = false;
-        let mut auto_shown = false;
-        let mut misses = 0u8;
-        let mut offer_cards = 3;
-        let mut last_poll = Instant::now();
-        let mut build_shown = false;
-        let mut build_game = None;
-        let mut champion: Option<&str> = None;
-        let mut champion_checked: Option<Instant> = None;
-        let mut loadout = builds::Loadout::default();
-        let mut build_stale = false;
-        let mut last_sample = String::new();
-        let mut last_saved: Option<Instant> = None;
         loop {
             match GetMessageW(&mut message, None, 0, 0).0 {
                 -1 => return Err(windows::core::Error::from_thread()),
-                0 => return Ok(()),
+                0 => {
+                    app.shared.update(|control| control.stop = true);
+                    return Ok(());
+                }
                 _ => {}
             }
-            let action = if message.message == WM_HOTKEY {
-                message.wParam.0 as i32
-            } else if message.message == WM_TIMER
-                && message.hwnd.0.is_null()
-                && message.wParam.0 == scan_timer
-            {
-                let game = foreground_game();
-                if game.is_some() != active {
-                    // Poll keys and own the F8 shortcuts only while League is focused.
-                    active = game.is_some();
-                    set_hotkeys(active);
-                    let _ = KillTimer(None, scan_timer);
-                    scan_timer =
-                        SetTimer(None, 0, if active { ACTIVE_TICK } else { IDLE_TICK }, None);
-                }
-                let Some(game) = game else {
-                    scan_held = false;
-                    if build_shown {
-                        let _ = ShowWindow(build_overlay, SW_HIDE);
-                        build_shown = false;
-                    }
-                    continue;
-                };
-                if build_game != Some(game) {
-                    build_game = Some(game);
-                    champion = None;
-                    champion_checked = None;
-                }
-                // Find the champion, then keep following the items you buy while the panel is on.
-                let wait = if champion.is_none() {
-                    CHAMPION_RETRY
-                } else {
-                    LOADOUT_POLL
-                };
-                if (champion.is_none() || SHOW_BUILDS.get())
-                    && champion_checked.is_none_or(|at| at.elapsed() >= wait)
-                {
-                    champion_checked = Some(Instant::now());
-                    let live = live::snapshot(&data);
-                    if champion.is_none() {
-                        champion = champion_override
-                            .as_deref()
-                            .or(live.as_ref().map(|&(id, _)| id));
-                    }
-                    if let Some((_, fresh)) = live
-                        && fresh != loadout
-                    {
-                        loadout = fresh;
-                        build_stale = true;
-                    }
-                }
-                if SHOW_BUILDS.get()
-                    && (!build_shown || build_stale)
-                    && let Some(rows) =
-                        champion.and_then(|id| build_rows(&data, &builds, id, &loadout))
-                {
-                    build_stale = false;
-                    build_shown = show_build(build_overlay, game, rows, build_shown)?;
-                }
-                let ctrl = key_down(VK_CONTROL);
-                let shift = key_down(VK_SHIFT);
-                let held = !key_down(VK_MENU)
-                    && if ctrl || shift {
-                        ctrl && shift && key_down(VK_M)
-                    } else {
-                        key_down(VK_F8)
-                    };
-                let pressed = held && !scan_held;
-                scan_held = held;
-                if pressed {
-                    SCAN
-                } else if last_poll.elapsed() >= AUTO_POLL {
-                    last_poll = Instant::now();
-                    let Ok(area) = game_area(game) else {
-                        continue;
-                    };
-                    if let Some(count) = scan::cards_open(&engine, &tiers, area) {
-                        offer_cards = count;
-                        misses = 0;
-                        AUTO
-                    } else {
-                        if auto_shown {
-                            misses += 1;
-                            if misses >= 2 {
-                                hide(overlay, &mut displayed);
-                                auto_shown = false;
-                            }
-                        }
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-            } else {
-                0
-            };
             match message.message {
-                WM_HOTKEY if message.wParam.0 == QUIT as usize => return Ok(()),
-                WM_HOTKEY if message.wParam.0 == TOGGLE_BUILDS as usize => {
-                    let show = !SHOW_BUILDS.get();
-                    SHOW_BUILDS.set(show);
-                    if !show && build_shown {
-                        let _ = ShowWindow(build_overlay, SW_HIDE);
-                        build_shown = false;
-                    }
-                    let _ = InvalidateRect(Some(overlay), None, false);
-                    println!("Build options {}", if show { "on" } else { "off" });
-                }
-                WM_HOTKEY if message.wParam.0 == SHOW_BUILD as usize => {
-                    // Re-detect the champion; the timer shows the panel again once found.
-                    champion = None;
-                    champion_checked = None;
-                    if build_shown {
-                        let _ = ShowWindow(build_overlay, SW_HIDE);
-                        build_shown = false;
-                    }
-                    println!("Refreshing champion for the build panel.");
-                }
-                _ if matches!(action, SCAN | DETAILS | AUTO) => {
-                    let auto = action == AUTO;
-                    if !auto {
-                        hide(overlay, &mut displayed);
-                        auto_shown = false;
-                    }
-                    let Some(game) = foreground_game() else {
-                        eprintln!("Scan skipped: focus the League game window first.");
-                        continue;
-                    };
-                    let area = match game_area(game) {
-                        Ok(area) => area,
-                        Err(error) => {
-                            eprintln!("Could not locate the League game area: {error}");
-                            continue;
-                        }
-                    };
-                    let width = area.right - area.left;
-                    let height = area.bottom - area.top;
-                    if !auto {
-                        println!("Scanning augment cards in the {width}x{height} game window.");
-                    }
-                    let count = if auto {
-                        offer_cards
-                    } else {
-                        scan::cards_open(&engine, &tiers, area).unwrap_or(3)
-                    };
-                    match scan::scan(&engine, &tiers, area, count) {
-                        Ok((cards, samples)) if GetForegroundWindow() == game => {
-                            let recognized = cards.iter().flatten().count();
-                            let read = scan::describe(&samples);
-                            if (!auto || (recognized > 0 && read != last_sample))
-                                && last_saved.is_none_or(|at| at.elapsed() >= SAMPLE_GAP)
-                            {
-                                save_samples(&samples, &read);
-                                last_saved = Some(Instant::now());
-                                last_sample = read;
-                            }
-                            if auto {
-                                if recognized == 0 {
-                                    continue;
-                                }
-                                if !auto_shown {
-                                    println!(
-                                        "Augment offer detected: recognized {recognized}/{count} titles."
-                                    );
-                                }
-                                auto_shown = true;
-                            } else {
-                                println!("Recognized {recognized}/{count} augment titles.");
-                            }
-                            let champion = champion.or_else(|| {
-                                (recognized > 0).then(|| live::champion(&data)).flatten()
-                            });
-                            if GetForegroundWindow() != game {
-                                continue;
-                            }
-                            let champion_picks = champion
-                                .and_then(|name| tiers::ChampionPicks::load(&data.patch, name));
-                            let centers = scan::card_centers(width, height, count);
-                            let details = action == DETAILS;
-                            HEADER.replace(if recognized == 0 {
-                                Some("No augment cards found".encode_utf16().collect())
-                            } else {
-                                details.then(|| {
-                                    let mut label = format!("Patch {}", data.patch);
-                                    if let Some(date) = &data.stats_date {
-                                        label.push_str("  ·  Stats ");
-                                        label.push_str(date);
-                                    }
-                                    label.encode_utf16().collect()
-                                })
-                            });
-                            BADGES.replace(
-                                (0..count)
-                                    .map(|i| Badge {
-                                        center: centers[i],
-                                        stats: cards[i],
-                                        build_hint: cards[i].filter(|_| !details).and_then(
-                                            |card| {
-                                                champion_picks
-                                                    .as_ref()
-                                                    .and_then(|picks| {
-                                                        picks.weapon_items(&data, card)
-                                                    })
-                                                    .map(|items| {
-                                                        let names: Vec<&str> = items
-                                                            .iter()
-                                                            .map(String::as_str)
-                                                            .collect();
-                                                        BuildLine::new(items.join(" / "), &names)
-                                                    })
-                                                    .or_else(|| {
-                                                        data.is_weapon_of_destiny(card)
-                                                            .then(|| {
-                                                                champion.and_then(|id| {
-                                                                    weapon_line(&builds, id)
-                                                                })
-                                                            })
-                                                            .flatten()
-                                                    })
-                                            },
-                                        ),
-                                        champion_pick: champion_picks
-                                            .as_ref()
-                                            .zip(cards[i])
-                                            .and_then(|(picks, card)| {
-                                                picks.match_share(&data, card)
-                                            })
-                                            .map(|(share, count)| {
-                                                format!(
-                                                    "CN {share:.2}% match share  ·  {count} picks"
-                                                )
-                                                .encode_utf16()
-                                                .collect()
-                                            }),
-                                        hint: cards[i]
-                                            .and_then(|card| {
-                                                if details {
-                                                    card.rank_change.map(|change| {
-                                                        format!("Global rank move {change:+}")
-                                                    })
-                                                } else {
-                                                    champion
-                                                        .and_then(|name| {
-                                                            data.combo_hint(name, card)
-                                                        })
-                                                        .map(|partner| {
-                                                            format!("Combo with {partner}")
-                                                        })
-                                                }
-                                            })
-                                            .map(|label| label.encode_utf16().collect()),
-                                    })
-                                    .collect(),
-                            );
-                            SetWindowPos(
-                                overlay,
-                                Some(HWND_TOPMOST),
-                                area.left,
-                                area.top + height * BADGE_CENTER_Y_PERCENT / 100
-                                    - BADGE_HEIGHT / 2
-                                    - HEADER_HEIGHT,
-                                width,
-                                HEADER_HEIGHT + HINT_TOP + HINT_HEIGHT,
-                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                            )?;
-                            report_visibility(overlay);
-                            let _ = InvalidateRect(Some(overlay), None, false);
-                            displayed = Some((game, Instant::now()));
-                            SetTimer(Some(overlay), 1, 200, None);
-                        }
-                        Ok(_) => {}
-                        Err(error) => eprintln!("Could not read card titles: {error}"),
+                WM_HOTKEY => {
+                    if app.hotkey(message.wParam.0 as i32) {
+                        app.shared.update(|control| control.stop = true);
+                        return Ok(());
                     }
                 }
-                WM_TIMER if message.hwnd == overlay => {
-                    if displayed.is_some_and(|(game, shown)| {
-                        GetForegroundWindow() != game || shown.elapsed() >= Duration::from_secs(6)
-                    }) {
-                        hide(overlay, &mut displayed);
-                    }
-                }
+                WM_FOCUS_CHANGED => app.sync_focus(),
+                WM_WORKER_EVENT => app.drain_events(),
+                tray::REFRESH_DATA => app.refresh_data(),
+                WM_TIMER if message.hwnd == overlay => app.notice_expired(),
                 _ => {
                     DispatchMessageW(&message);
+                    // A modal tray menu swallows thread messages, so catch up on anything missed.
+                    app.sync_focus();
+                    app.drain_events();
                 }
             }
         }
     }
 }
 
-fn set_hotkeys(on: bool) {
-    let keys: [(i32, HOT_KEY_MODIFIERS); 4] = [
-        (DETAILS, MOD_SHIFT),
-        (SHOW_BUILD, MOD_ALT),
-        (TOGGLE_BUILDS, MOD_CONTROL),
-        (QUIT, MOD_CONTROL | MOD_SHIFT),
-    ];
-    for (id, modifiers) in keys {
+/// Runs on the UI thread whenever the foreground window changes. Nothing polls for focus.
+unsafe extern "system" fn foreground_hook(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _window: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let _ =
+        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_FOCUS_CHANGED, WPARAM(0), LPARAM(0)) };
+}
+
+/// What the build panel was last drawn from.
+struct RenderedBuild {
+    lane: builds::LaneOverride,
+    compact: bool,
+}
+
+/// The augment offer on screen, kept so it can be redrawn when the champion becomes known.
+#[derive(Clone)]
+struct OfferState {
+    count: usize,
+    cards: Vec<Option<tiers::CardStats>>,
+    details: bool,
+}
+
+struct App {
+    shared: Arc<Shared>,
+    overlay: HWND,
+    build_overlay: HWND,
+    tray: Option<tray::Tray>,
+    refreshing: Arc<AtomicBool>,
+    data: Arc<tiers::Dataset>,
+    tiers: Arc<tiers::Tiers>,
+    builds: Arc<builds::Builds>,
+    champion_override: Option<String>,
+    champion: Option<String>,
+    /// The League window that currently has focus.
+    game: Option<HWND>,
+    /// The most recent League window, to notice a new game.
+    last_game: Option<HWND>,
+    loadout: builds::Loadout,
+    lane: builds::LaneOverride,
+    /// `Some(true)` forces the one-line panel, `Some(false)` the full one; `None` picks by game state.
+    compact_override: Option<bool>,
+    build_shown: bool,
+    rendered: Option<RenderedBuild>,
+    last_offer: Option<OfferState>,
+    offer_shown: bool,
+    hotkeys_on: bool,
+    generation: u64,
+}
+
+impl App {
+    fn notify(&self, title: &str, text: &str) {
+        if let Some(tray) = &self.tray {
+            tray.notify(title, text);
+        }
+    }
+
+    /// Reacts to League gaining or losing focus.
+    fn sync_focus(&mut self) {
+        let game = foreground_game();
+        if game == self.game {
+            return;
+        }
+        match game {
+            Some(game) => self.gain_focus(game),
+            None => self.lose_focus(),
+        }
+    }
+
+    fn gain_focus(&mut self, game: HWND) {
+        self.game = Some(game);
+        if self.last_game != Some(game) {
+            // A new game window: forget the previous game's champion, items and lane choice.
+            self.last_game = Some(game);
+            self.champion = self.champion_override.clone();
+            self.loadout = builds::Loadout::default();
+            self.lane = builds::LaneOverride::Auto;
+            self.compact_override = None;
+            self.rendered = None;
+            self.last_offer = None;
+        }
+        self.set_hotkeys(true);
+        self.shared.update(|control| {
+            control.focused_game = Some(game.0 as usize);
+            control.force_live_poll = true;
+        });
+        self.redraw_build();
+    }
+
+    fn lose_focus(&mut self) {
+        self.game = None;
+        self.set_hotkeys(false);
+        self.hide_offer();
+        self.hide_build();
+        self.last_offer = None;
+        self.rendered = None;
+        self.shared.update(|control| control.focused_game = None);
+    }
+
+    fn set_hotkeys(&mut self, on: bool) {
+        if self.hotkeys_on == on {
+            return;
+        }
+        self.hotkeys_on = on;
+        let keys: [(i32, HOT_KEY_MODIFIERS, VIRTUAL_KEY); 7] = [
+            (SCAN, HOT_KEY_MODIFIERS(0), VK_F8),
+            (
+                SCAN_ALT,
+                HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
+                VK_M,
+            ),
+            (DETAILS, MOD_SHIFT, VK_F8),
+            (TOGGLE_COMPACT, MOD_ALT, VK_F8),
+            (
+                CYCLE_LANE,
+                HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+                VK_F8,
+            ),
+            (TOGGLE_BUILDS, MOD_CONTROL, VK_F8),
+            (QUIT, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0), VK_F8),
+        ];
+        for (id, modifiers, key) in keys {
+            unsafe {
+                if on {
+                    if let Err(error) =
+                        RegisterHotKey(None, id, MOD_NOREPEAT | modifiers, u32::from(key.0))
+                    {
+                        eprintln!("Shortcut {id} is taken by another app: {error}");
+                    }
+                } else {
+                    let _ = UnregisterHotKey(None, id);
+                }
+            }
+        }
+    }
+
+    /// Handles a registered shortcut. Returns true to quit.
+    fn hotkey(&mut self, id: i32) -> bool {
+        match id {
+            QUIT => return true,
+            SCAN | SCAN_ALT | DETAILS => {
+                self.hide_offer();
+                self.last_offer = None;
+                let kind = if id == DETAILS {
+                    ManualScan::Details
+                } else {
+                    ManualScan::Normal
+                };
+                println!("Scanning augment cards.");
+                self.shared.update(|control| control.manual = Some(kind));
+            }
+            TOGGLE_BUILDS => {
+                let show = !SHOW_BUILDS.get();
+                SHOW_BUILDS.set(show);
+                if show {
+                    self.redraw_build();
+                } else {
+                    self.hide_build();
+                }
+                let _ = unsafe { InvalidateRect(Some(self.overlay), None, false) };
+                println!("Build options {}", if show { "on" } else { "off" });
+            }
+            TOGGLE_COMPACT => {
+                self.compact_override = Some(!self.compact());
+                println!(
+                    "Build panel {}",
+                    if self.compact() {
+                        "compact"
+                    } else {
+                        "expanded"
+                    }
+                );
+                self.shared.update(|control| control.force_live_poll = true);
+                self.redraw_build();
+            }
+            CYCLE_LANE => {
+                self.lane = self.lane.next();
+                println!("Build lane: {}", self.lane.label());
+                self.redraw_build();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// The panel is the one-line pill during combat and the full panel while you can shop.
+    fn compact(&self) -> bool {
+        self.compact_override
+            .unwrap_or_else(|| !self.loadout.in_shop_window() && !self.loadout.items.is_empty())
+    }
+
+    fn drain_events(&mut self) {
+        loop {
+            let events = self.shared.take_events();
+            if events.is_empty() {
+                return;
+            }
+            for event in events {
+                self.handle_event(event);
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: WorkerEvent) {
+        match event {
+            WorkerEvent::Offer {
+                generation,
+                count,
+                cards,
+                manual,
+                details,
+            } => {
+                if generation != self.generation || self.game.is_none() {
+                    return;
+                }
+                if self.champion.is_none() {
+                    // Per-champion numbers need the champion; ask the worker to look right now.
+                    self.shared.update(|control| control.force_live_poll = true);
+                }
+                let recognized = cards.iter().flatten().count();
+                if !manual && recognized > 0 {
+                    println!("Augment offer detected: recognized {recognized}/{count} titles.");
+                }
+                self.last_offer = Some(OfferState {
+                    count,
+                    cards,
+                    details,
+                });
+                self.render_offer();
+            }
+            WorkerEvent::OfferClosed => {
+                self.hide_offer();
+                self.last_offer = None;
+            }
+            WorkerEvent::LiveUpdated { champion, loadout } => self.live_updated(champion, loadout),
+            WorkerEvent::DataReloaded(result) => self.data_reloaded(result),
+        }
+    }
+
+    fn live_updated(&mut self, champion: String, fresh: builds::Loadout) {
+        if self.game.is_none() {
+            return;
+        }
+        let champion = self.champion_override.clone().unwrap_or(champion);
+        let champion_changed = self.champion.as_deref() != Some(champion.as_str());
+        let shop_changed = fresh.in_shop_window() != self.loadout.in_shop_window();
+        let inputs_changed = !fresh.same_build_inputs(&self.loadout);
+        if shop_changed {
+            // A death or respawn goes back to choosing the panel size automatically.
+            self.compact_override = None;
+        }
+        self.champion = Some(champion);
+        self.loadout = fresh;
+        let stale = self.rendered.as_ref().is_none_or(|rendered| {
+            champion_changed
+                || inputs_changed
+                || shop_changed
+                || rendered.lane != self.lane
+                || rendered.compact != self.compact()
+        });
+        if stale {
+            self.redraw_build();
+        }
+        if champion_changed && self.last_offer.is_some() {
+            // The offer arrived before the champion was known: add its per-champion numbers.
+            self.render_offer();
+        }
+    }
+
+    fn data_reloaded(
+        &mut self,
+        result: std::result::Result<
+            (
+                updater::RefreshReport,
+                Arc<tiers::Dataset>,
+                Arc<builds::Builds>,
+            ),
+            String,
+        >,
+    ) {
+        match result {
+            Ok((report, data, builds)) => {
+                self.data = data;
+                self.tiers = Arc::new(self.data.tiers());
+                self.builds = builds;
+                self.generation += 1;
+                let (generation, data, tiers) = (
+                    self.generation,
+                    Arc::clone(&self.data),
+                    Arc::clone(&self.tiers),
+                );
+                self.shared.update(|control| {
+                    control.generation = generation;
+                    control.data = data;
+                    control.tiers = tiers;
+                    // Cards recognized with the old data point at the wrong augments.
+                    control.reset_scanner = true;
+                    control.force_live_poll = true;
+                });
+                self.hide_offer();
+                self.last_offer = None;
+                self.rendered = None;
+                self.redraw_build();
+                let text = format!(
+                    "Patch {}  ·  stats {}  ·  {} augments  ·  {} champions",
+                    report.patch, report.stats_date, report.augments, report.champions
+                );
+                println!("Patch data refreshed: {text}");
+                if self.data.patch == report.patch {
+                    self.notify("Patch data updated", &text);
+                } else {
+                    self.notify(
+                        "Patch data downloaded but not loadable",
+                        &format!("Still using patch {}.", self.data.patch),
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("Patch data refresh failed: {error}");
+                self.notify("Patch data refresh failed", &error);
+            }
+        }
+    }
+
+    /// "Refresh patch data" from the tray menu: download on a short-lived thread.
+    fn refresh_data(&mut self) {
+        if self.refreshing.swap(true, Ordering::SeqCst) {
+            self.notify("Refreshing patch data...", "A refresh is already running.");
+            return;
+        }
+        self.notify(
+            "Refreshing patch data...",
+            "Downloading the latest ARAM Mayhem statistics. This takes a minute.",
+        );
+        let shared = Arc::clone(&self.shared);
+        let refreshing = Arc::clone(&self.refreshing);
+        let spawned = std::thread::Builder::new()
+            .name("overlay-refresh".into())
+            .spawn(move || {
+                let result = updater::refresh_patch_data().map(|report| {
+                    let dir = updater::data_dir();
+                    (
+                        report,
+                        Arc::new(tiers::Dataset::load_with_override(dir.as_deref())),
+                        Arc::new(builds::Builds::load_with_override(dir.as_deref())),
+                    )
+                });
+                refreshing.store(false, Ordering::SeqCst);
+                shared.post(WorkerEvent::DataReloaded(result));
+            });
+        if let Err(error) = spawned {
+            self.refreshing.store(false, Ordering::SeqCst);
+            self.notify("Patch data refresh failed", &error.to_string());
+        }
+    }
+
+    fn hide_offer(&mut self) {
         unsafe {
-            if on {
-                if let Err(error) =
-                    RegisterHotKey(None, id, MOD_NOREPEAT | modifiers, VK_F8.0 as u32)
-                {
-                    eprintln!("Shortcut {id} is taken by another app: {error}");
-                }
-            } else {
-                let _ = UnregisterHotKey(None, id);
+            let _ = KillTimer(Some(self.overlay), 1);
+            if self.offer_shown {
+                let _ = ShowWindow(self.overlay, SW_HIDE);
             }
         }
+        self.offer_shown = false;
+    }
+
+    fn hide_build(&mut self) {
+        if self.build_shown {
+            let _ = unsafe { ShowWindow(self.build_overlay, SW_HIDE) };
+        }
+        self.build_shown = false;
+    }
+
+    /// The "No augment cards found" notice timed out.
+    fn notice_expired(&mut self) {
+        self.hide_offer();
+    }
+
+    fn redraw_build(&mut self) {
+        let Some(game) = self.game else {
+            return;
+        };
+        if !SHOW_BUILDS.get() {
+            self.hide_build();
+            return;
+        }
+        let Some(champion) = self.champion.clone() else {
+            return;
+        };
+        let compact = self.compact();
+        let rows = build_rows(
+            &self.data,
+            &self.builds,
+            &champion,
+            &self.loadout,
+            self.lane,
+            compact,
+        );
+        self.rendered = Some(RenderedBuild {
+            lane: self.lane,
+            compact,
+        });
+        match rows {
+            Some(rows) => {
+                match unsafe {
+                    show_build(self.build_overlay, game, rows, compact, self.build_shown)
+                } {
+                    Ok(shown) => self.build_shown = shown,
+                    Err(error) => {
+                        eprintln!("Could not show the build panel: {error}");
+                        self.hide_build();
+                    }
+                }
+            }
+            None => self.hide_build(),
+        }
+    }
+
+    /// Draws the augment badges for `last_offer`. They stay until the offer closes or focus is lost.
+    fn render_offer(&mut self) {
+        let (
+            Some(game),
+            Some(OfferState {
+                count,
+                cards,
+                details,
+            }),
+        ) = (self.game, self.last_offer.clone())
+        else {
+            return;
+        };
+        let area = match unsafe { game_area(game) } {
+            Ok(area) => area,
+            Err(error) => {
+                eprintln!("Could not locate the League game area: {error}");
+                return;
+            }
+        };
+        let width = area.right - area.left;
+        let height = area.bottom - area.top;
+        let recognized = cards.iter().flatten().count();
+        let data = &*self.data;
+        let champion = self.champion.as_deref();
+        let verdict = data.evaluate_offer(champion, &cards);
+        let reroll = !details && verdict.recommend_reroll;
+        let picks = champion.and_then(|name| tiers::ChampionPicks::load(&data.patch, name));
+        let centers = scan::card_centers(width, height, count);
+        let badges: Vec<Badge> = (0..count)
+            .map(|index| {
+                let card = cards.get(index).copied().flatten();
+                let champion_stats = champion
+                    .zip(card)
+                    .and_then(|(name, card)| data.champion_stats(name, card));
+                let is_best =
+                    !details && !reroll && recognized >= 2 && verdict.best_index == Some(index);
+                let label =
+                    card.map(|card| badge_text(card, champion_stats.filter(|_| !details), is_best));
+                let build_hint = card.filter(|_| !details).and_then(|card| {
+                    picks
+                        .as_ref()
+                        .and_then(|picks| picks.weapon_items(data, card))
+                        .map(|items| {
+                            let names: Vec<&str> = items.iter().map(String::as_str).collect();
+                            BuildLine::new(items.join(" / "), &names)
+                        })
+                        .or_else(|| {
+                            data.is_weapon_of_destiny(card)
+                                .then(|| champion.and_then(|id| weapon_line(&self.builds, id)))
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            data.augment_item_hint(card).map(|(label, items)| {
+                                BuildLine::new(format!("{label}: {}", items.join(" / ")), items)
+                            })
+                        })
+                });
+                Badge {
+                    center: centers[index],
+                    grade: card.map(|card| champion_stats.map_or(card.tier, |stats| stats.tier)),
+                    label: label.unwrap_or_default().encode_utf16().collect(),
+                    is_best,
+                    build_hint,
+                    champion_pick: picks
+                        .as_ref()
+                        .zip(card)
+                        .and_then(|(picks, card)| picks.match_share(data, card))
+                        .map(|(share, count)| {
+                            format!("CN {share:.2}% match share  ·  {count} picks")
+                                .encode_utf16()
+                                .collect()
+                        }),
+                    hint: card
+                        .and_then(|card| {
+                            if details {
+                                card.rank_change
+                                    .map(|change| format!("Global rank move {change:+}"))
+                            } else {
+                                champion
+                                    .and_then(|name| data.combo_hint(name, card))
+                                    .map(|partner| format!("Combo with {partner}"))
+                            }
+                        })
+                        .map(|label| label.encode_utf16().collect()),
+                }
+            })
+            .collect();
+        HEADER.replace(if recognized == 0 {
+            Some(Header::plain("No augment cards found".to_string()))
+        } else if details {
+            let mut label = format!("Patch {}", data.patch);
+            if let Some(date) = &data.stats_date {
+                label.push_str("  ·  Stats ");
+                label.push_str(date);
+            }
+            Some(Header::plain(label))
+        } else if reroll {
+            Some(Header::reroll())
+        } else {
+            None
+        });
+        BADGES.replace(badges);
+        unsafe {
+            let shown = SetWindowPos(
+                self.overlay,
+                Some(HWND_TOPMOST),
+                area.left,
+                area.top + height * BADGE_CENTER_Y_PERCENT / 100 - BADGE_HEIGHT / 2 - HEADER_HEIGHT,
+                width,
+                HEADER_HEIGHT + HINT_TOP + HINT_HEIGHT,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            if let Err(error) = shown {
+                eprintln!("Could not show the augment badges: {error}");
+                return;
+            }
+            report_visibility(self.overlay);
+            let _ = InvalidateRect(Some(self.overlay), None, false);
+            if recognized == 0 {
+                // Nothing to track: the empty notice clears itself.
+                SetTimer(Some(self.overlay), 1, EMPTY_NOTICE_MS, None);
+                self.last_offer = None;
+            } else {
+                // A recognized offer stays up until it closes or League loses focus.
+                let _ = KillTimer(Some(self.overlay), 1);
+            }
+        }
+        self.offer_shown = true;
     }
 }
 
-fn key_down(key: VIRTUAL_KEY) -> bool {
-    unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
+/// The text on a card's badge: the champion's own win-rate change when known, else global pick data.
+fn badge_text(
+    card: tiers::CardStats,
+    champion: Option<tiers::ChampionAugmentStats>,
+    best: bool,
+) -> String {
+    let label = match champion {
+        Some(stats) => format!(
+            "{:+.1} pp WR  ·  {} games",
+            stats.win_delta,
+            thousands(stats.games)
+        ),
+        None => badge_label(card),
+    };
+    if best {
+        format!("★ BEST  ·  {label}")
+    } else {
+        label
+    }
 }
 
 fn build_rows(
@@ -516,29 +1189,65 @@ fn build_rows(
     builds: &builds::Builds,
     id: &str,
     loadout: &builds::Loadout,
+    lane: builds::LaneOverride,
+    compact: bool,
 ) -> Option<Vec<BuildLine>> {
     let champion = data.champions.get(id)?;
-    let plan = builds.plan(id, loadout)?;
+    let plan = builds.plan_with_lane(id, loadout, lane)?;
+    let lane_tag = if lane == builds::LaneOverride::Auto {
+        String::new()
+    } else {
+        format!("[{}]  ", lane.label())
+    };
+    if compact {
+        let line = if let Some(next) = &plan.next {
+            BuildLine::new(
+                format!(
+                    "{lane_tag}Next: {}  ·  {}  ·  Alt+F8",
+                    next.name,
+                    short_tag(&plan)
+                ),
+                &[next.name],
+            )
+        } else if plan.full_build {
+            BuildLine::new(
+                format!("{lane_tag}{}  ·  Full build  ·  Alt+F8", champion.name),
+                &[],
+            )
+        } else {
+            BuildLine::new(
+                format!(
+                    "{lane_tag}{}  ·  {}  ·  Alt+F8",
+                    champion.name, plan.summary
+                ),
+                &[],
+            )
+        };
+        return Some(vec![line]);
+    }
     let mut rows = Vec::new();
     if let Some(core) = &plan.route {
         let route: Vec<&str> = core.items.iter().map(|&(name, _)| name).collect();
         let header = match (core.win, core.games) {
             (Some(win), Some(games)) => format!(
-                "{}  ·  {}  ·  {:.1}% win  ·  {} games",
+                "{lane_tag}{}  ·  {}  ·  {:.1}% win  ·  {} games",
                 champion.name,
                 plan.summary,
                 win * 100.0,
                 thousands(games)
             ),
-            _ => format!("{}  ·  {} core", champion.name, plan.summary),
+            _ => format!("{lane_tag}{}  ·  {} core", champion.name, plan.summary),
         };
         rows.push(BuildLine::new(header, &[]));
         rows.push(BuildLine::marked(route.join(" → "), &core.items));
     } else {
         let header = if plan.full_build {
-            format!("{}  ·  Full build  ·  {}", champion.name, plan.summary)
+            format!(
+                "{lane_tag}{}  ·  Full build  ·  {}",
+                champion.name, plan.summary
+            )
         } else {
-            format!("{}  ·  {}", champion.name, plan.summary)
+            format!("{lane_tag}{}  ·  {}", champion.name, plan.summary)
         };
         rows.push(BuildLine::new(header, &[]));
     }
@@ -572,6 +1281,12 @@ fn build_rows(
             &defense.items,
         ));
     }
+    if let Some(situational) = &plan.situational {
+        rows.push(BuildLine::new(
+            format!("{}: {}", situational.label, situational.items.join(" / ")),
+            &situational.items,
+        ));
+    }
     if let Some(boots) = plan.boots {
         rows.push(BuildLine::new(format!("Boots: {boots}"), &[boots]));
     }
@@ -593,6 +1308,21 @@ fn build_rows(
         &[],
     ));
     Some(rows)
+}
+
+/// What the one-line panel says about the enemy team, e.g. `Vs 4 AP` or `Vs Healing`.
+fn short_tag(plan: &builds::Plan) -> String {
+    if let Some(defense) = &plan.defense {
+        format!(
+            "Vs {} {}",
+            defense.threat,
+            if defense.magic { "AP" } else { "AD" }
+        )
+    } else if let Some(situational) = &plan.situational {
+        situational.label.to_string()
+    } else {
+        plan.summary.clone()
+    }
 }
 
 /// 25276 as "25k", 940 as "940".
@@ -655,10 +1385,16 @@ unsafe fn show_build(
     build_overlay: HWND,
     game: HWND,
     rows: Vec<BuildLine>,
+    compact: bool,
     was_shown: bool,
 ) -> Result<bool> {
     let area = unsafe { game_area(game)? };
-    let width = BUILD_WIDTH.min(area.right - area.left - 32);
+    let full_width = if compact {
+        BUILD_COMPACT_WIDTH
+    } else {
+        BUILD_WIDTH
+    };
+    let width = full_width.min(area.right - area.left - 32);
     let height = BUILD_PAD * 2 + rows.len() as i32 * BUILD_ROW;
     if width <= 0 || area.bottom - area.top < BUILD_TOP + height + 32 {
         return Ok(false);
@@ -681,15 +1417,6 @@ unsafe fn show_build(
         println!("Build panel shown.");
     }
     Ok(true)
-}
-
-unsafe fn hide(overlay: HWND, displayed: &mut Option<(HWND, Instant)>) {
-    if displayed.take().is_some() {
-        unsafe {
-            let _ = ShowWindow(overlay, SW_HIDE);
-            let _ = KillTimer(Some(overlay), 1);
-        }
-    }
 }
 
 unsafe fn game_area(game: HWND) -> Result<RECT> {
@@ -787,27 +1514,34 @@ unsafe extern "system" fn window_proc(
                 let half_width = ((second.center - first.center - 8) / 2).clamp(1, 161);
                 let middle = (first.center + last.center) / 2;
                 HEADER.with_borrow_mut(|header| {
-                    if let Some(label) = header {
-                        draw_chip(dc, label, middle, half_width, 0);
+                    if let Some(header) = header {
+                        draw_item_chip(
+                            dc,
+                            &mut header.text,
+                            middle,
+                            half_width,
+                            0,
+                            &[],
+                            ChipStyle {
+                                border: header.border,
+                                border_width: header.border_width,
+                                text: header.color,
+                            },
+                        );
                     }
                 });
                 for badge in badges {
                     let Badge {
                         center,
-                        stats,
+                        grade,
+                        label,
                         hint,
                         build_hint,
                         champion_pick,
+                        is_best,
                     } = badge;
-                    let (center, stats) = (*center, *stats);
-                    let (grade, mut label) = match stats {
-                        Some(stats) => (
-                            stats.tier,
-                            badge_label(stats).encode_utf16().collect::<Vec<_>>(),
-                        ),
-                        None => ('?', Vec::new()),
-                    };
-                    let half_width = if stats.is_some() {
+                    let center = *center;
+                    let half_width = if grade.is_some() {
                         half_width
                     } else {
                         half_width.min(21)
@@ -819,33 +1553,36 @@ unsafe extern "system" fn window_proc(
                         bottom: HEADER_HEIGHT + BADGE_HEIGHT,
                     };
                     let accent = COLORREF(match grade {
-                        'S' => 0x007fe3ff,
-                        'A' => 0x00f1b8d9,
-                        'B' => 0x00ffcea1,
-                        'C' => 0x00d0d0a3,
+                        Some('S') => 0x007fe3ff,
+                        Some('A') => 0x00f1b8d9,
+                        Some('B') => 0x00ffcea1,
+                        Some('C') => 0x00d0d0a3,
                         _ => 0x00c0b7b0,
                     });
-                    rounded_plate(dc, &rect, accent);
+                    if *is_best {
+                        rounded_plate(dc, &rect, BEST_BORDER, 2);
+                    } else {
+                        rounded_plate(dc, &rect, accent, 1);
+                    }
                     let mut tier_rect = rect;
-                    if stats.is_some() && half_width >= 40 {
+                    let show_label = grade.is_some() && half_width >= 40;
+                    if show_label {
                         tier_rect.right = rect.left + 42;
                         rect.left = tier_rect.right;
                         rect.right -= 9;
-                    } else {
-                        label.clear();
                     }
                     SetTextColor(dc, accent);
                     DrawTextW(
                         dc,
-                        &mut [grade as u16],
+                        &mut [grade.unwrap_or('?') as u16],
                         &mut tier_rect,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
-                    if !label.is_empty() {
-                        SetTextColor(dc, COLORREF(0x00f5f2ed));
+                    if show_label && !label.is_empty() {
+                        SetTextColor(dc, TEXT_COLOR);
                         DrawTextW(
                             dc,
-                            &mut label,
+                            label,
                             &mut rect,
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                         );
@@ -859,12 +1596,29 @@ unsafe extern "system" fn window_proc(
                             half_width,
                             HEADER_HEIGHT + HINT_TOP,
                             &build.icons,
+                            ChipStyle::PLAIN,
                         );
                     } else if let Some(hint) = hint {
-                        draw_chip(dc, hint, center, half_width, HEADER_HEIGHT + HINT_TOP);
+                        draw_item_chip(
+                            dc,
+                            hint,
+                            center,
+                            half_width,
+                            HEADER_HEIGHT + HINT_TOP,
+                            &[],
+                            ChipStyle::PLAIN,
+                        );
                     }
                     if let Some(pick) = champion_pick {
-                        draw_chip(dc, pick, center, half_width, CHAMPION_TOP);
+                        draw_item_chip(
+                            dc,
+                            pick,
+                            center,
+                            half_width,
+                            CHAMPION_TOP,
+                            &[],
+                            ChipStyle::PLAIN,
+                        );
                     }
                 }
             });
@@ -882,7 +1636,7 @@ unsafe fn draw_build(dc: HDC, area: &RECT, rows: &mut [BuildLine]) {
     }
     let last = rows.len() - 1;
     unsafe {
-        rounded_plate(dc, area, COLORREF(0x00645748));
+        rounded_plate(dc, area, PLATE_BORDER, 1);
         for (index, row) in rows.iter_mut().enumerate() {
             let top = BUILD_PAD + index as i32 * BUILD_ROW;
             let mut rect = RECT {
@@ -910,8 +1664,19 @@ unsafe fn draw_build(dc: HDC, area: &RECT, rows: &mut [BuildLine]) {
     }
 }
 
-unsafe fn draw_chip(dc: HDC, label: &mut [u16], center: i32, half_width: i32, top: i32) {
-    unsafe { draw_item_chip(dc, label, center, half_width, top, &[]) }
+#[derive(Clone, Copy)]
+struct ChipStyle {
+    border: COLORREF,
+    border_width: i32,
+    text: COLORREF,
+}
+
+impl ChipStyle {
+    const PLAIN: Self = Self {
+        border: PLATE_BORDER,
+        border_width: 1,
+        text: TEXT_COLOR,
+    };
 }
 
 unsafe fn draw_item_chip(
@@ -921,6 +1686,7 @@ unsafe fn draw_item_chip(
     half_width: i32,
     top: i32,
     icons: &[(icons::Icon, bool)],
+    style: ChipStyle,
 ) {
     unsafe {
         let mut rect = RECT {
@@ -929,11 +1695,11 @@ unsafe fn draw_item_chip(
             top,
             bottom: top + HINT_HEIGHT,
         };
-        rounded_plate(dc, &rect, COLORREF(0x00645748));
+        rounded_plate(dc, &rect, style.border, style.border_width);
         rect.left += 7;
         rect.right -= 7;
         draw_row_icons(dc, &mut rect, icons);
-        SetTextColor(dc, COLORREF(0x00f5f2ed));
+        SetTextColor(dc, style.text);
         DrawTextW(
             dc,
             label,
@@ -983,9 +1749,9 @@ fn badge_label(stats: tiers::CardStats) -> String {
     label
 }
 
-unsafe fn rounded_plate(dc: HDC, rect: &RECT, accent: COLORREF) {
+unsafe fn rounded_plate(dc: HDC, rect: &RECT, accent: COLORREF, border_width: i32) {
     unsafe {
-        let pen = CreatePen(PS_SOLID, 1, accent);
+        let pen = CreatePen(PS_SOLID, border_width, accent);
         let brush = CreateSolidBrush(COLORREF(0x00221b13));
         let old_pen = SelectObject(dc, pen.into());
         let old_brush = SelectObject(dc, brush.into());
@@ -1002,5 +1768,79 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
         let brush = CreateSolidBrush(color);
         FillRect(dc, rect, brush);
         let _ = DeleteObject(brush.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dataset() -> tiers::Dataset {
+        tiers::Dataset::load()
+    }
+
+    #[test]
+    fn badge_text_prefers_champion_win_rate_and_marks_the_best_card() {
+        let data = dataset();
+        let tiers = data.tiers();
+        let (card, _) = tiers.recognize("Jeweled Gauntlet").unwrap();
+        let champion = tiers::ChampionAugmentStats {
+            tier: 'A',
+            win_delta: 1.34,
+            games: 25_276,
+        };
+        assert_eq!(
+            badge_text(card, Some(champion), false),
+            "+1.3 pp WR  ·  25k games"
+        );
+        assert_eq!(
+            badge_text(card, Some(champion), true),
+            "★ BEST  ·  +1.3 pp WR  ·  25k games"
+        );
+        let global = badge_text(card, None, true);
+        assert!(global.starts_with("★ BEST  ·  ") && global.contains("% pick"));
+    }
+
+    #[test]
+    fn compact_panel_is_one_line_and_expanded_adds_the_situational_row() {
+        let data = dataset();
+        let builds = builds::Builds::load();
+        let id = "lucian";
+        let loadout = builds::Loadout {
+            game_time: 600.0,
+            ..Default::default()
+        };
+        let compact = build_rows(
+            &data,
+            &builds,
+            id,
+            &loadout,
+            builds::LaneOverride::Auto,
+            true,
+        )
+        .unwrap();
+        assert_eq!(compact.len(), 1);
+        let expanded = build_rows(
+            &data,
+            &builds,
+            id,
+            &loadout,
+            builds::LaneOverride::Auto,
+            false,
+        )
+        .unwrap();
+        assert!(expanded.len() > 1);
+        let tagged = build_rows(
+            &data,
+            &builds,
+            id,
+            &loadout,
+            builds::LaneOverride::Tank,
+            true,
+        )
+        .unwrap();
+        let text = String::from_utf16_lossy(&tagged[0].text);
+        assert!(text.starts_with("[Tank]  "), "{text}");
+        assert!(text.ends_with("Alt+F8"), "{text}");
     }
 }

@@ -315,6 +315,7 @@ pub struct Sample {
 
 impl Sample {
     /// Did OCR read a known augment from this card?
+    #[cfg(test)]
     pub fn is_matched(&self) -> bool {
         self.matched
     }
@@ -446,38 +447,6 @@ fn read_offer(
     Ok((cards, samples))
 }
 
-/// Manual scan of a `count`-card layout: one strip capture, every card OCR'd in parallel.
-pub fn scan(
-    engine: &OcrEngine,
-    tiers: &Tiers,
-    game: RECT,
-    count: usize,
-) -> Result<(Vec<Option<CardStats>>, Vec<Sample>)> {
-    let mut cards = vec![None; count];
-    let mut samples = vec![Sample::default(); count];
-    let mut capturer = StripCapturer::new();
-    let Some(strip) = capturer.capture_strip(game) else {
-        return Ok((cards, samples));
-    };
-    let indices: Vec<usize> = (0..count).collect();
-    for (index, stats, sample) in ocr_cards(engine, tiers, &strip, game, count, &indices)? {
-        cards[index] = stats;
-        samples[index] = sample;
-    }
-    Ok((cards, samples))
-}
-
-/// Cheap check for the augment offer: OCR one title per layout (from a single capture, both in
-/// parallel) and return the card count of the layout that matched.
-pub fn cards_open(engine: &OcrEngine, tiers: &Tiers, game: RECT) -> Option<usize> {
-    let mut capturer = StripCapturer::new();
-    let strip = capturer.capture_strip(game)?;
-    probe_layouts(engine, tiers, &strip, game)
-        .ok()?
-        .into_iter()
-        .find_map(|(count, stats, _)| stats.map(|_| count))
-}
-
 /// Text OCR returned for every card, for the log and for spotting a changed offer.
 pub fn describe(samples: &[Sample]) -> String {
     samples
@@ -577,11 +546,6 @@ impl Scanner {
             empty_streak: 0,
             idle_skips: 0,
         }
-    }
-
-    /// Card count of the offer currently tracked as open.
-    pub fn active_count(&self) -> Option<usize> {
-        self.active_count
     }
 
     /// Forgets the open offer so the next poll starts from scratch.
