@@ -3,7 +3,7 @@
 //! stacking avoidance, and live enemy team damage profiles.
 
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 #[derive(Deserialize)]
 pub struct Builds {
@@ -57,6 +57,57 @@ pub struct Enemy {
 pub struct Loadout {
     pub items: Vec<u32>,
     pub enemies: Vec<Enemy>,
+    /// Whether the local player is currently dead (at the respawn shop).
+    pub is_dead: bool,
+    /// Seconds since the game started.
+    pub game_time: f64,
+    pub current_gold: f64,
+}
+
+#[allow(dead_code)]
+impl Loadout {
+    /// True when `other` would produce the same build advice (items and enemies only), so a
+    /// ticking clock or gold total doesn't force the plan to be recomputed.
+    pub fn same_build_inputs(&self, other: &Self) -> bool {
+        self.items == other.items && self.enemies == other.enemies
+    }
+
+    /// True while the player is likely to be shopping: dead, or still in the opening shop phase.
+    pub fn in_shop_window(&self) -> bool {
+        self.is_dead || self.game_time < 45.0
+    }
+}
+
+/// A manual build-lane choice that overrides the automatic AD/AP/Tank detection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[allow(dead_code)]
+pub enum LaneOverride {
+    #[default]
+    Auto,
+    Ad,
+    Ap,
+    Tank,
+}
+
+#[allow(dead_code)]
+impl LaneOverride {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Ad,
+            Self::Ad => Self::Ap,
+            Self::Ap => Self::Tank,
+            Self::Tank => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Ad => "AD",
+            Self::Ap => "AP",
+            Self::Tank => "Tank",
+        }
+    }
 }
 
 pub struct CoreRoute<'a> {
@@ -75,9 +126,19 @@ pub struct Plan<'a> {
     pub options: Vec<&'a str>,
     pub defense: Option<Defense<'a>>,
     pub boots: Option<&'a str>,
+    /// One situational callout against the enemy team's healing, shields, or tanks.
+    #[allow(dead_code)]
+    pub situational: Option<Situational<'a>>,
     /// How many finished legendaries the suggestions took into account.
     pub owned: usize,
     pub full_build: bool,
+}
+
+/// A single compact ARAM callout such as "Vs Healing" with the items that answer it.
+#[allow(dead_code)]
+pub struct Situational<'a> {
+    pub label: &'static str,
+    pub items: Vec<&'a str>,
 }
 
 pub struct Pick<'a> {
@@ -96,6 +157,7 @@ pub struct Defense<'a> {
 enum BuildLane {
     Ad,
     Ap,
+    Tank,
     Open,
 }
 
@@ -187,6 +249,122 @@ const STYLES: &[&str] = &[
     "MagicPenetration",
 ];
 
+/// Champions whose kit heals or sustains heavily enough to want Grievous Wounds.
+const HEAVY_HEALERS: &[&str] = &[
+    "soraka",
+    "sona",
+    "vladimir",
+    "swain",
+    "drmundo",
+    "aatrox",
+    "warwick",
+    "briar",
+    "sylas",
+    "zac",
+    "yuumi",
+    "milio",
+    "seraphine",
+    "fiora",
+    "olaf",
+    "kayn",
+    "nasus",
+    "illaoi",
+    "maokai",
+    "rengar",
+    "samira",
+    "nilah",
+];
+
+const SUSTAIN_ITEMS: &[&str] = &[
+    "Bloodthirster",
+    "Blade of The Ruined King",
+    "Ravenous Hydra",
+    "Endless Hunger",
+    "Spirit Visage",
+    "Moonstone Renewer",
+    "Riftmaker",
+    "Warmog's Armor",
+];
+
+/// Items that apply Grievous Wounds.
+const GRIEVOUS_ITEMS: &[&str] = &[
+    "Mortal Reminder",
+    "Chempunk Chainsword",
+    "Morellonomicon",
+    "Thornmail",
+];
+
+/// Champions that shield themselves or allies often enough to want Serpent's Fang.
+const HEAVY_SHIELDERS: &[&str] = &[
+    "lulu",
+    "karma",
+    "janna",
+    "seraphine",
+    "lux",
+    "ivern",
+    "tahmkench",
+    "mordekaiser",
+    "sett",
+    "shen",
+    "riven",
+    "yone",
+    "yasuo",
+    "ambessa",
+    "nautilus",
+    "sion",
+    "orianna",
+];
+
+const SHIELD_ITEMS: &[&str] = &[
+    "Immortal Shieldbow",
+    "Sterak's Gage",
+    "Maw of Malmortius",
+    "Kaenic Rookern",
+    "Locket of the Iron Solari",
+    "Eclipse",
+    "Archangel's Staff",
+];
+
+const TANK_ITEMS: &[&str] = &[
+    "Heartsteel",
+    "Warmog's Armor",
+    "Sunfire Aegis",
+    "Hollow Radiance",
+    "Thornmail",
+    "Randuin's Omen",
+    "Jak'Sho, The Protean",
+    "Frozen Heart",
+    "Unending Despair",
+    "Kaenic Rookern",
+    "Force of Nature",
+    "Spirit Visage",
+];
+
+const AD_TANK_SHRED: &[&str] = &[
+    "Lord Dominik's Regards",
+    "Mortal Reminder",
+    "Blade of The Ruined King",
+    "Black Cleaver",
+    "Terminus",
+];
+
+const AP_TANK_SHRED: &[&str] = &[
+    "Liandry's Torment",
+    "Void Staff",
+    "Cryptbloom",
+    "Bloodletter's Curse",
+];
+
+const SERPENTS_FANG: &str = "Serpent's Fang";
+
+/// What the enemy team makes worth countering, and whether the player already has the answer.
+#[derive(Default)]
+struct Counters {
+    anti_heal: bool,
+    anti_shield: bool,
+    tank_shred: bool,
+}
+
 const BERSERKERS_GREAVES: u32 = 3006;
 
 /// Mayhem reports some items under six-digit mode IDs (123430 is Rite of Ruin, 3430).
@@ -197,6 +375,47 @@ pub fn item_key(id: u32) -> u32 {
 impl Builds {
     pub fn load() -> Self {
         serde_json::from_str(include_str!("../data/builds.json")).expect("bundled build dataset")
+    }
+
+    /// Load `builds.json` from `override_dir` when present and valid, else the bundled dataset.
+    #[allow(dead_code)]
+    pub fn load_with_override(override_dir: Option<&Path>) -> Self {
+        override_dir
+            .and_then(|dir| std::fs::read_to_string(dir.join("builds.json")).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(Self::load)
+    }
+
+    fn id_of(&self, name: &str) -> Option<u32> {
+        self.items
+            .iter()
+            .find(|(_, item)| item.name == name)
+            .map(|(&id, _)| id)
+    }
+
+    fn is_tank_stat(&self, id: u32) -> bool {
+        self.has_tag(id, "Health") || self.has_tag(id, "Armor") || self.has_tag(id, "SpellBlock")
+    }
+
+    /// Score nudge that keeps suggestions on a manually forced Tank lane.
+    fn lane_bias(&self, lane: BuildLane, id: u32) -> f64 {
+        if lane != BuildLane::Tank {
+            return 0.0;
+        }
+        if self.is_tank_stat(id) {
+            1.5
+        } else if self.is_pure_ad(id) || self.is_pure_ap(id) {
+            -4.0
+        } else {
+            -1.0
+        }
+    }
+
+    fn enemy_item_names<'a>(&'a self, enemy: &'a Enemy) -> impl Iterator<Item = &'a str> {
+        enemy
+            .items
+            .iter()
+            .filter_map(|&raw| self.name(item_key(raw)))
     }
 
     /// True when the champion's primary damage profile in Mayhem is AP / Magic.
@@ -266,6 +485,9 @@ impl Builds {
         match lane {
             BuildLane::Ad => !self.is_pure_ap(id),
             BuildLane::Ap => !self.is_pure_ad(id),
+            BuildLane::Tank => {
+                self.is_tank_stat(id) || (!self.is_pure_ad(id) && !self.is_pure_ap(id))
+            }
             BuildLane::Open => true,
         }
     }
@@ -476,9 +698,11 @@ impl Builds {
         lane: BuildLane,
         boots: &[u32],
     ) -> Vec<u32> {
-        let needs_as = lane != BuildLane::Ap && self.champion_needs_as(champion, entry);
+        let needs_as = !matches!(lane, BuildLane::Ap | BuildLane::Tank)
+            && self.champion_needs_as(champion, entry);
         let crit_cap = Self::crit_cap(champion);
-        let is_tank_champ = self.champion_threat(champion) == Threat::Tank;
+        let is_tank_champ =
+            lane == BuildLane::Tank || self.champion_threat(champion) == Threat::Tank;
         let min_games = (entry.games / 20).max(500);
         let pool: Vec<(u32, u32, f64)> = {
             let strict: Vec<_> = entry
@@ -524,7 +748,7 @@ impl Builds {
                         let share =
                             (f64::from(games) / f64::from(entry.games.max(1))).clamp(0.01, 1.0);
                         let pop = (share / 0.05).ln().clamp(-1.0, 2.5);
-                        let mut s = edge + pop * 1.15;
+                        let mut s = edge + pop * 1.15 + self.lane_bias(lane, id);
                         if slot == 0 {
                             if self.is_late_pen(id) {
                                 s -= 4.0;
@@ -584,6 +808,46 @@ impl Builds {
     }
 
     pub fn plan(&self, champion: &str, loadout: &Loadout) -> Option<Plan<'_>> {
+        self.plan_with_lane(champion, loadout, LaneOverride::Auto)
+    }
+
+    /// Enemy-team counters worth surfacing: heavy healing, shielding, or tank stacking.
+    fn counters(&self, loadout: &Loadout) -> Counters {
+        let mut healers = 0usize;
+        let mut shielders = 0usize;
+        let mut tanks = 0usize;
+        for enemy in &loadout.enemies {
+            let champion = enemy.champion.as_str();
+            let items: Vec<&str> = self.enemy_item_names(enemy).collect();
+            let holds = |list: &[&str]| items.iter().any(|name| list.contains(name));
+            if HEAVY_HEALERS.contains(&champion) || holds(SUSTAIN_ITEMS) {
+                healers += 1;
+            }
+            if HEAVY_SHIELDERS.contains(&champion) || holds(SHIELD_ITEMS) {
+                shielders += 1;
+            }
+            let tank_items = items
+                .iter()
+                .filter(|name| TANK_ITEMS.contains(name))
+                .count();
+            if self.enemy_threat(enemy) == Threat::Tank || tank_items >= 2 {
+                tanks += 1;
+            }
+        }
+        Counters {
+            anti_heal: healers >= 2,
+            anti_shield: shielders >= 2,
+            tank_shred: tanks >= 2,
+        }
+    }
+
+    /// Plan the next purchases, optionally forcing the AD, AP, or Tank build lane.
+    pub fn plan_with_lane(
+        &self,
+        champion: &str,
+        loadout: &Loadout,
+        override_lane: LaneOverride,
+    ) -> Option<Plan<'_>> {
         let entry = self.champions.get(champion)?;
         let owned: Vec<u32> = loadout
             .items
@@ -622,7 +886,13 @@ impl Builds {
             .iter()
             .filter(|&&(id, ..)| self.is_pure_ap(id))
             .count();
-        let lane = if owned_ad > 0 && owned_ap == 0 {
+        let lane = if override_lane != LaneOverride::Auto {
+            match override_lane {
+                LaneOverride::Ad => BuildLane::Ad,
+                LaneOverride::Ap => BuildLane::Ap,
+                _ => BuildLane::Tank,
+            }
+        } else if owned_ad > 0 && owned_ap == 0 {
             if pool_ad >= 3 {
                 BuildLane::Ad
             } else {
@@ -665,7 +935,8 @@ impl Builds {
             .filter(|&&id| self.has_tag(id, "CriticalStrike"))
             .count();
         let crit_capped = owned_crit >= crit_cap;
-        let needs_as = lane != BuildLane::Ap && self.champion_needs_as(champion, entry);
+        let needs_as = !matches!(lane, BuildLane::Ap | BuildLane::Tank)
+            && self.champion_needs_as(champion, entry);
         let has_as = owned.contains(&BERSERKERS_GREAVES)
             || legendaries
                 .iter()
@@ -684,6 +955,33 @@ impl Builds {
                 .is_some_and(|name| SHIELD_HEAL_ITEMS.contains(&name))
         });
         let full_build = legendaries.len() + usize::from(has_boots) >= 6;
+
+        // Situational ARAM callouts: chase an answer only while the player lacks one.
+        let counters = self.counters(loadout);
+        let ap_damage = match lane {
+            BuildLane::Ap => true,
+            BuildLane::Open => self.champion_threat(champion) == Threat::Magic,
+            BuildLane::Ad | BuildLane::Tank => false,
+        };
+        let (grievous_picks, grievous_fallback, shred_picks): (&[&str], &str, &[&str]) = match lane
+        {
+            BuildLane::Tank => (&["Thornmail", "Chempunk Chainsword"], "Thornmail", &[]),
+            _ if ap_damage => (&["Morellonomicon"], "Morellonomicon", AP_TANK_SHRED),
+            _ => (
+                &["Mortal Reminder", "Chempunk Chainsword"],
+                "Mortal Reminder",
+                AD_TANK_SHRED,
+            ),
+        };
+        let owns_any = |names: &[&str]| {
+            legendaries
+                .iter()
+                .any(|&id| self.name(id).is_some_and(|name| names.contains(&name)))
+        };
+        let want_grievous = counters.anti_heal && !owns_any(GRIEVOUS_ITEMS);
+        let want_fang =
+            counters.anti_shield && lane == BuildLane::Ad && !owns_any(&[SERPENTS_FANG]);
+        let want_shred = counters.tank_shred && !shred_picks.is_empty() && !owns_any(shred_picks);
 
         // 4. Select a valid, lane-matching published route — or synthesize a lane core if needed.
         let published_route = entry
@@ -795,6 +1093,25 @@ impl Builds {
                     score += if owned_armor >= 2 { 1.0 } else { bonus };
                 } else if self.is_pure_mr(id) {
                     score -= if enemy_magic == 0 { 3.5 } else { 1.5 };
+                }
+            }
+
+            // Forced Tank lane: favor health/resist items, shun glass-cannon ones.
+            score += self.lane_bias(lane, id);
+
+            // Counter the enemy team's healing, shields, and tanks.
+            if let Some(name) = self.name(id) {
+                if want_grievous && grievous_picks.contains(&name) {
+                    score += if name == "Mortal Reminder" { 4.0 } else { 3.0 };
+                }
+                if want_grievous && name == "Lord Dominik's Regards" {
+                    score -= 1.0;
+                }
+                if want_fang && name == SERPENTS_FANG {
+                    score += 2.5;
+                }
+                if want_shred && shred_picks.contains(&name) {
+                    score += 2.0;
                 }
             }
 
@@ -916,6 +1233,52 @@ impl Builds {
             picked.and_then(|&(id, ..)| self.name(id))
         };
 
+        // 8b. One compact callout: Vs Healing > Vs Shields (AD only) > Vs Tanks.
+        let surface = |names: &[&str], max: usize| -> Vec<&str> {
+            ranked
+                .iter()
+                .filter_map(|&(id, ..)| self.name(id))
+                .filter(|name| names.contains(name))
+                .take(max)
+                .collect()
+        };
+        let standard = |name: &str| -> Vec<&str> {
+            self.id_of(name)
+                .filter(|&id| !has(id) && !blocked(id) && self.lane_allows(lane, id))
+                .and_then(|id| self.name(id))
+                .into_iter()
+                .collect()
+        };
+        let situational = [
+            ("Vs Healing", want_grievous),
+            ("Vs Shields", want_fang),
+            ("Vs Tanks", want_shred),
+        ]
+        .into_iter()
+        .filter(|&(_, wanted)| wanted)
+        .find_map(|(label, _)| {
+            let items = match label {
+                "Vs Healing" => {
+                    let picks = surface(grievous_picks, 2);
+                    if picks.is_empty() {
+                        standard(grievous_fallback)
+                    } else {
+                        picks
+                    }
+                }
+                "Vs Shields" => {
+                    let picks = surface(&[SERPENTS_FANG], 1);
+                    if picks.is_empty() {
+                        standard(SERPENTS_FANG)
+                    } else {
+                        picks
+                    }
+                }
+                _ => surface(shred_picks, 2),
+            };
+            (!items.is_empty()).then_some(Situational { label, items })
+        });
+
         // 9. Show core route when early or on-route; otherwise show a crisp League summary header.
         let show_route = on_route || (legendaries.len() <= 1 && !route_ids.is_empty());
         let route = if show_route {
@@ -937,6 +1300,7 @@ impl Builds {
             BuildLane::Ad if owned_crit > 0 => tags.push("AD Crit"),
             BuildLane::Ad => tags.push("AD"),
             BuildLane::Ap => tags.push("AP"),
+            BuildLane::Tank => tags.push("Tank"),
             BuildLane::Open => {
                 if self.champion_threat(champion) == Threat::Tank {
                     tags.push("Tank");
@@ -960,6 +1324,7 @@ impl Builds {
             options,
             defense: defense.filter(|defense| !defense.items.is_empty()),
             boots,
+            situational,
             owned: legendaries.len(),
             full_build,
         })
@@ -1046,6 +1411,7 @@ mod tests {
                 ],
             ),
             enemies: enemies(&["zyra", "alistar", "seraphine", "aurelionsol", "mel"]),
+            ..Default::default()
         };
         let plan = builds.plan("yasuo", &live_yasuo).unwrap();
         assert_eq!(plan.owned, 4);
@@ -1109,7 +1475,6 @@ mod tests {
 
         // Live enemy items override champion defaults (e.g. AD Kai'Sa vs AP Kai'Sa).
         let ap_kaisa = Loadout {
-            items: Vec::new(),
             enemies: vec![
                 Enemy {
                     champion: "kaisa".to_string(),
@@ -1132,6 +1497,7 @@ mod tests {
                     items: ids(&builds, &["Yun Tal Wildarrows"]),
                 },
             ],
+            ..Default::default()
         };
         let plan = builds.plan("yasuo", &ap_kaisa).unwrap();
         let defense = plan.defense.unwrap();
@@ -1190,6 +1556,7 @@ mod tests {
         let ap_yasuo = Loadout {
             items: ids(&builds, &["Rite of Ruin"]),
             enemies: Vec::new(),
+            ..Default::default()
         };
         let plan = builds.plan("yasuo", &ap_yasuo).unwrap();
         assert!(
@@ -1200,5 +1567,442 @@ mod tests {
                 .iter()
                 .any(|&(n, held)| n == "Rite of Ruin" && held)
         );
+    }
+
+    fn with_enemies(items: &[&str], enemies: Vec<Enemy>) -> Loadout {
+        let builds = Builds::load();
+        Loadout {
+            items: ids(&builds, items),
+            enemies,
+            ..Default::default()
+        }
+    }
+
+    fn callout(
+        builds: &Builds,
+        champion: &str,
+        lane: LaneOverride,
+        loadout: &Loadout,
+    ) -> Option<(&'static str, Vec<String>)> {
+        builds
+            .plan_with_lane(champion, loadout, lane)
+            .unwrap()
+            .situational
+            .map(|s| (s.label, s.items.iter().map(|n| n.to_string()).collect()))
+    }
+
+    #[test]
+    fn loadout_live_state_helpers() {
+        let base = Loadout {
+            items: vec![3006],
+            game_time: 10.0,
+            current_gold: 500.0,
+            ..Default::default()
+        };
+        let ticked = Loadout {
+            game_time: 70.0,
+            current_gold: 900.0,
+            ..base.clone()
+        };
+        assert!(base.same_build_inputs(&ticked));
+        assert_ne!(base, ticked);
+        let bought = Loadout {
+            items: vec![3006, 3036],
+            ..base.clone()
+        };
+        assert!(!base.same_build_inputs(&bought));
+        let scouted = Loadout {
+            enemies: enemies(&["lux"]),
+            ..base.clone()
+        };
+        assert!(!base.same_build_inputs(&scouted));
+
+        assert!(base.in_shop_window());
+        assert!(!ticked.in_shop_window());
+        assert!(
+            Loadout {
+                is_dead: true,
+                ..ticked.clone()
+            }
+            .in_shop_window()
+        );
+        assert!(
+            !Loadout {
+                game_time: 45.0,
+                ..Default::default()
+            }
+            .in_shop_window()
+        );
+    }
+
+    #[test]
+    fn lane_override_cycles_and_labels() {
+        let mut lane = LaneOverride::default();
+        assert_eq!(lane, LaneOverride::Auto);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(lane.label());
+            lane = lane.next();
+        }
+        assert_eq!(seen, ["Auto", "AD", "AP", "Tank"]);
+        assert_eq!(lane, LaneOverride::Auto);
+    }
+
+    #[test]
+    fn lane_override_flips_builds_and_ignores_owned_items() {
+        let builds = Builds::load();
+        let none = Loadout::default();
+        fn pool_items<'a>(plan: &Plan<'a>) -> Vec<&'a str> {
+            plan.route
+                .iter()
+                .flat_map(|route| route.items.iter().map(|&(name, _)| name))
+                .chain(plan.next.iter().map(|pick| pick.name))
+                .chain(plan.options.iter().copied())
+                .collect()
+        }
+        for champion in ["kaisa", "yasuo", "ashe", "sylas"] {
+            let auto = builds.plan(champion, &none).unwrap();
+            let explicit = builds
+                .plan_with_lane(champion, &none, LaneOverride::Auto)
+                .unwrap();
+            assert_eq!(auto.summary, explicit.summary, "{champion}");
+
+            let ad = builds
+                .plan_with_lane(champion, &none, LaneOverride::Ad)
+                .unwrap();
+            assert!(ad.summary.starts_with("AD"), "{champion}: {}", ad.summary);
+            for name in pool_items(&ad) {
+                assert!(
+                    !builds.is_pure_ap(ids(&builds, &[name])[0]),
+                    "{champion} AD {name}"
+                );
+            }
+
+            let ap = builds
+                .plan_with_lane(champion, &none, LaneOverride::Ap)
+                .unwrap();
+            assert_eq!(ap.summary, "AP", "{champion}");
+            for name in pool_items(&ap) {
+                assert!(
+                    !builds.is_pure_ad(ids(&builds, &[name])[0]),
+                    "{champion} AP {name}"
+                );
+            }
+
+            let tank = builds
+                .plan_with_lane(champion, &none, LaneOverride::Tank)
+                .unwrap();
+            assert_eq!(tank.summary, "Tank", "{champion}");
+            let tank_items = pool_items(&tank);
+            let mut any_tank_stat = false;
+            for name in tank_items {
+                let id = ids(&builds, &[name])[0];
+                assert!(
+                    builds.lane_allows(BuildLane::Tank, id),
+                    "{champion} Tank {name}"
+                );
+                any_tank_stat |= builds.is_tank_stat(id);
+            }
+            assert!(any_tank_stat, "{champion} Tank build has no tank stats");
+        }
+
+        // Kai'Sa and Yasuo flip even after buying an item from the other lane.
+        let ad_yasuo = with_enemies(&["Infinity Edge"], Vec::new());
+        let plan = builds
+            .plan_with_lane("yasuo", &ad_yasuo, LaneOverride::Ap)
+            .unwrap();
+        assert_eq!(plan.summary, "AP");
+        assert!(plan.next.is_some());
+        for name in pool_items(&plan) {
+            assert!(!builds.is_pure_ad(ids(&builds, &[name])[0]), "{name}");
+        }
+        let ap_kaisa = with_enemies(&["Rabadon's Deathcap"], Vec::new());
+        let plan = builds
+            .plan_with_lane("kaisa", &ap_kaisa, LaneOverride::Ad)
+            .unwrap();
+        assert!(plan.summary.starts_with("AD"));
+        for name in pool_items(&plan) {
+            assert!(!builds.is_pure_ap(ids(&builds, &[name])[0]), "{name}");
+        }
+    }
+
+    #[test]
+    fn anti_heal_callout_hides_once_grievous_wounds_is_owned() {
+        let builds = Builds::load();
+        let healers = enemies(&["soraka", "sona", "garen"]);
+        let loadout = with_enemies(&[], healers.clone());
+
+        let (label, items) = callout(&builds, "yasuo", LaneOverride::Ad, &loadout).unwrap();
+        assert_eq!(label, "Vs Healing");
+        assert!(!items.is_empty() && items.len() <= 2);
+        assert_eq!(
+            items[0], "Mortal Reminder",
+            "MR is preferred over LDR: {items:?}"
+        );
+        assert!(!items.contains(&"Lord Dominik's Regards".to_string()));
+
+        let (label, items) = callout(&builds, "lux", LaneOverride::Ap, &loadout).unwrap();
+        assert_eq!(label, "Vs Healing");
+        assert_eq!(items, ["Morellonomicon"]);
+
+        // One healer is not enough.
+        let one = with_enemies(&[], enemies(&["soraka", "garen"]));
+        assert!(callout(&builds, "yasuo", LaneOverride::Ad, &one).is_none());
+
+        // Heavy-sustain items count, even on champions that are not healers.
+        let sustain = with_enemies(
+            &[],
+            vec![
+                Enemy {
+                    champion: "garen".to_string(),
+                    items: ids(&builds, &["Bloodthirster"]),
+                },
+                Enemy {
+                    champion: "ashe".to_string(),
+                    items: ids(&builds, &["Blade of The Ruined King"]),
+                },
+            ],
+        );
+        assert_eq!(
+            callout(&builds, "yasuo", LaneOverride::Ad, &sustain)
+                .unwrap()
+                .0,
+            "Vs Healing"
+        );
+
+        // Owning an answer hides the callout.
+        for (champion, lane, owned) in [
+            ("yasuo", LaneOverride::Ad, "Mortal Reminder"),
+            ("yasuo", LaneOverride::Ad, "Chempunk Chainsword"),
+            ("yasuo", LaneOverride::Ad, "Thornmail"),
+            ("lux", LaneOverride::Ap, "Morellonomicon"),
+        ] {
+            let loadout = with_enemies(&[owned], healers.clone());
+            assert!(
+                callout(&builds, champion, lane, &loadout).is_none(),
+                "{champion} owning {owned}"
+            );
+        }
+    }
+
+    #[test]
+    fn anti_heal_boosts_grievous_wounds_in_the_plan() {
+        let builds = Builds::load();
+        let held = ["Infinity Edge", "Death's Dance"];
+        let quiet = with_enemies(&held, enemies(&["garen", "ashe", "lux"]));
+        let healing = with_enemies(&held, enemies(&["soraka", "sona", "garen"]));
+        let rank = |champion: &str, loadout: &Loadout| {
+            let plan = builds
+                .plan_with_lane(champion, loadout, LaneOverride::Ad)
+                .unwrap();
+            let rank = plan
+                .next
+                .iter()
+                .map(|pick| pick.name)
+                .chain(plan.options.iter().copied())
+                .position(|name| name == "Mortal Reminder")
+                .unwrap_or(usize::MAX);
+            (rank, plan.situational.is_some())
+        };
+        let mut improved = 0;
+        for champion in ["ashe", "lucian", "jhin", "caitlyn", "garen", "jax", "yasuo"] {
+            let (before, _) = rank(champion, &quiet);
+            let (after, callout) = rank(champion, &healing);
+            assert!(after <= before, "{champion}: {before} -> {after}");
+            assert!(callout, "{champion}");
+            improved += usize::from(after < before);
+        }
+        assert!(improved > 0, "Mortal Reminder never moved up vs healing");
+    }
+
+    #[test]
+    fn anti_shield_callout_is_ad_only() {
+        let builds = Builds::load();
+        let shields = with_enemies(&[], enemies(&["lulu", "janna", "garen"]));
+        let (label, items) = callout(&builds, "yasuo", LaneOverride::Ad, &shields).unwrap();
+        assert_eq!(label, "Vs Shields");
+        assert_eq!(items, ["Serpent's Fang"]);
+
+        let ap = callout(&builds, "lux", LaneOverride::Ap, &shields);
+        assert!(
+            ap.is_none(),
+            "AP never gets Serpent's Fang: {:?}",
+            ap.map(|a| a.0)
+        );
+
+        let owned = with_enemies(&["Serpent's Fang"], enemies(&["lulu", "janna", "garen"]));
+        assert!(callout(&builds, "yasuo", LaneOverride::Ad, &owned).is_none());
+
+        // Shield items trigger it too.
+        let shield_items = with_enemies(
+            &[],
+            vec![
+                Enemy {
+                    champion: "garen".to_string(),
+                    items: ids(&builds, &["Immortal Shieldbow"]),
+                },
+                Enemy {
+                    champion: "ashe".to_string(),
+                    items: ids(&builds, &["Maw of Malmortius"]),
+                },
+            ],
+        );
+        assert_eq!(
+            callout(&builds, "yasuo", LaneOverride::Ad, &shield_items)
+                .unwrap()
+                .0,
+            "Vs Shields"
+        );
+        let one = with_enemies(&[], enemies(&["lulu", "garen"]));
+        assert!(callout(&builds, "yasuo", LaneOverride::Ad, &one).is_none());
+    }
+
+    #[test]
+    fn tank_shred_callout_vs_heartsteel_and_armor_stackers() {
+        let builds = Builds::load();
+        let stackers = with_enemies(
+            &[],
+            vec![
+                Enemy {
+                    champion: "garen".to_string(),
+                    items: ids(&builds, &["Heartsteel", "Warmog's Armor", "Sunfire Aegis"]),
+                },
+                Enemy {
+                    champion: "ashe".to_string(),
+                    items: ids(&builds, &["Randuin's Omen", "Thornmail"]),
+                },
+            ],
+        );
+        let (label, items) = callout(&builds, "yasuo", LaneOverride::Ad, &stackers).unwrap();
+        assert_eq!(label, "Vs Tanks");
+        assert!(!items.is_empty() && items.len() <= 2);
+        for name in &items {
+            assert!(AD_TANK_SHRED.contains(&name.as_str()), "{name}");
+        }
+
+        let (label, items) = callout(&builds, "lux", LaneOverride::Ap, &stackers).unwrap();
+        assert_eq!(label, "Vs Tanks");
+        for name in &items {
+            assert!(AP_TANK_SHRED.contains(&name.as_str()), "{name}");
+        }
+
+        // Tank champions with no items yet count through their profile.
+        let by_profile = with_enemies(&[], enemies(&["alistar", "leona", "ashe"]));
+        let plan = builds
+            .plan_with_lane("yasuo", &by_profile, LaneOverride::Ad)
+            .unwrap();
+        assert_eq!(plan.situational.as_ref().map(|s| s.label), Some("Vs Tanks"));
+
+        // One tank is not enough, and owning a shredder hides the callout.
+        let one = with_enemies(&[], enemies(&["alistar", "ashe"]));
+        assert!(callout(&builds, "yasuo", LaneOverride::Ad, &one).is_none());
+        let owned = with_enemies(&["Black Cleaver"], stackers.enemies.clone());
+        assert!(callout(&builds, "yasuo", LaneOverride::Ad, &owned).is_none());
+    }
+
+    #[test]
+    fn situational_callouts_stay_to_one_row_by_priority() {
+        let builds = Builds::load();
+        // Healers, shielders, and tanks together: healing wins, then shields, then tanks.
+        let mixed = vec![
+            Enemy {
+                champion: "soraka".to_string(),
+                items: ids(&builds, &["Heartsteel", "Warmog's Armor"]),
+            },
+            Enemy {
+                champion: "lulu".to_string(),
+                items: ids(&builds, &["Randuin's Omen", "Thornmail"]),
+            },
+            Enemy {
+                champion: "sona".to_string(),
+                items: Vec::new(),
+            },
+            Enemy {
+                champion: "janna".to_string(),
+                items: Vec::new(),
+            },
+        ];
+        let loadout = with_enemies(&[], mixed.clone());
+        assert_eq!(
+            callout(&builds, "yasuo", LaneOverride::Ad, &loadout)
+                .unwrap()
+                .0,
+            "Vs Healing"
+        );
+        // Mortal Reminder answers healing (and also shreds), so shields come next.
+        let loadout = with_enemies(&["Chempunk Chainsword"], mixed.clone());
+        assert_eq!(
+            callout(&builds, "yasuo", LaneOverride::Ad, &loadout)
+                .unwrap()
+                .0,
+            "Vs Shields"
+        );
+        let loadout = with_enemies(&["Chempunk Chainsword", "Serpent's Fang"], mixed.clone());
+        assert_eq!(
+            callout(&builds, "yasuo", LaneOverride::Ad, &loadout)
+                .unwrap()
+                .0,
+            "Vs Tanks"
+        );
+        // On AP, shields never show, so tanks follow healing.
+        let loadout = with_enemies(&["Morellonomicon"], mixed);
+        assert_eq!(
+            callout(&builds, "lux", LaneOverride::Ap, &loadout)
+                .unwrap()
+                .0,
+            "Vs Tanks"
+        );
+        // No enemy info, no callout.
+        assert!(
+            builds
+                .plan("yasuo", &Loadout::default())
+                .unwrap()
+                .situational
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn load_with_override_prefers_valid_override_and_falls_back() {
+        let bundled = Builds::load();
+        let root = std::env::temp_dir().join(format!("mayhem-builds-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(Builds::load_with_override(None).games, bundled.games);
+        // Missing directory and missing file fall back.
+        assert_eq!(
+            Builds::load_with_override(Some(&root.join("nope"))).games,
+            bundled.games
+        );
+        assert_eq!(
+            Builds::load_with_override(Some(&root)).source_patch,
+            bundled.source_patch
+        );
+
+        // Invalid JSON falls back.
+        std::fs::write(root.join("builds.json"), "{ not json").unwrap();
+        assert_eq!(
+            Builds::load_with_override(Some(&root)).source_patch,
+            bundled.source_patch
+        );
+        // Valid JSON of the wrong shape falls back.
+        std::fs::write(root.join("builds.json"), r#"{"games":1}"#).unwrap();
+        assert_eq!(Builds::load_with_override(Some(&root)).games, bundled.games);
+
+        // A valid override wins.
+        std::fs::write(
+            root.join("builds.json"),
+            r#"{"source_patch":"override","games":7,"items":{},"champions":{}}"#,
+        )
+        .unwrap();
+        let loaded = Builds::load_with_override(Some(&root));
+        assert_eq!(
+            (loaded.source_patch.as_str(), loaded.games),
+            ("override", 7)
+        );
+        assert!(loaded.plan("yasuo", &Loadout::default()).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

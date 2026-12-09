@@ -10,13 +10,121 @@ use crate::{
     tiers::Dataset,
 };
 
+/// Result of one [`LiveClient::poll`].
+#[derive(Debug, PartialEq)]
+#[allow(dead_code)]
+pub enum PollSnapshot<'a> {
+    /// The Live Client response is byte-identical to the previous successful one.
+    Unchanged,
+    /// A fresh snapshot of the local player's champion and loadout.
+    Updated(&'a str, Loadout),
+    /// No game is reachable, or the local player could not be identified.
+    NoGame,
+}
+
+/// Live Client Data API poller that keeps its WinHTTP session and connection open between polls.
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct LiveClient {
+    // Declared before `session` so the connection closes first.
+    connection: Option<Handle>,
+    session: Option<Handle>,
+    last_raw: Vec<u8>,
+}
+
+#[allow(dead_code)]
+impl LiveClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fetch the game state, skipping JSON parsing when the response is unchanged.
+    pub fn poll<'a>(&mut self, data: &'a Dataset) -> PollSnapshot<'a> {
+        match self.fetch() {
+            Some(raw) => self.ingest(data, raw),
+            None => {
+                self.last_raw.clear();
+                PollSnapshot::NoGame
+            }
+        }
+    }
+
+    /// Forget the previous response so the next poll parses afresh.
+    pub fn reset(&mut self) {
+        self.last_raw.clear();
+    }
+
+    fn ingest<'a>(&mut self, data: &'a Dataset, raw: Vec<u8>) -> PollSnapshot<'a> {
+        if !self.last_raw.is_empty() && raw == self.last_raw {
+            return PollSnapshot::Unchanged;
+        }
+        match snapshot_from_response(data, &raw) {
+            Some((champion, loadout)) => {
+                self.last_raw = raw;
+                PollSnapshot::Updated(champion, loadout)
+            }
+            None => {
+                self.last_raw.clear();
+                PollSnapshot::NoGame
+            }
+        }
+    }
+
+    fn drop_handles(&mut self) {
+        self.connection = None;
+        self.session = None;
+    }
+
+    fn ensure_connection(&mut self) -> Option<&Handle> {
+        if self.connection.is_none() {
+            let null = PCWSTR::null();
+            unsafe {
+                let session = Handle::new(WinHttpOpen(
+                    w!("Minimal Mayhem Overlay"),
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    null,
+                    null,
+                    0,
+                ))?;
+                WinHttpSetTimeouts(session.0, 250, 250, 250, 250).ok()?;
+                let connection = Handle::new(WinHttpConnect(session.0, w!("127.0.0.1"), 2999, 0))?;
+                self.session = Some(session);
+                self.connection = Some(connection);
+            }
+        }
+        self.connection.as_ref()
+    }
+
+    /// The response body, or `None` when no game answers (including a non-200 status).
+    fn fetch(&mut self) -> Option<Vec<u8>> {
+        let reused = self.connection.is_some();
+        match request(self.ensure_connection()?) {
+            Ok(body) => body,
+            Err(()) => {
+                self.drop_handles();
+                if !reused {
+                    return None;
+                }
+                // The kept-alive connection may have gone stale: retry once on a fresh one.
+                match request(self.ensure_connection()?) {
+                    Ok(body) => body,
+                    Err(()) => {
+                        self.drop_handles();
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn champion(data: &Dataset) -> Option<&str> {
     snapshot(data).map(|(champion, _)| champion)
 }
 
-/// The local player's champion, items, and the enemy team's champions.
+/// The local player's champion, items, enemy team, and live game state.
 pub fn snapshot(data: &Dataset) -> Option<(&str, Loadout)> {
-    snapshot_from_response(data, &read_game()?)
+    snapshot_from_response(data, &LiveClient::new().fetch()?)
 }
 
 fn snapshot_from_response<'a>(data: &'a Dataset, response: &[u8]) -> Option<(&'a str, Loadout)> {
@@ -54,7 +162,16 @@ fn snapshot_from_response<'a>(data: &'a Dataset, response: &[u8]) -> Option<(&'a
         })
         .collect();
     let items = player.items.iter().map(|item| item.item_id).collect();
-    Some((champion, Loadout { items, enemies }))
+    Some((
+        champion,
+        Loadout {
+            items,
+            enemies,
+            is_dead: player.is_dead,
+            game_time: game.game_data.game_time,
+            current_gold: active.current_gold,
+        },
+    ))
 }
 
 fn champion_key<'a>(data: &'a Dataset, player: &Player) -> Option<&'a str> {
@@ -80,6 +197,15 @@ fn champion_key<'a>(data: &'a Dataset, player: &Player) -> Option<&'a str> {
 struct Game {
     active_player: Player,
     all_players: Vec<Player>,
+    #[serde(default)]
+    game_data: GameData,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GameData {
+    #[serde(default)]
+    game_time: f64,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +218,10 @@ struct Player {
     team: Option<String>,
     #[serde(default)]
     items: Vec<LiveItem>,
+    #[serde(default)]
+    is_dead: bool,
+    #[serde(default)]
+    current_gold: f64,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +231,9 @@ struct LiveItem {
 }
 
 struct Handle(*mut c_void);
+
+// WinHTTP handles are thread-safe; a `LiveClient` is only ever used by one thread at a time.
+unsafe impl Send for Handle {}
 
 impl Handle {
     fn new(raw: *mut c_void) -> Option<Self> {
@@ -114,18 +247,11 @@ impl Drop for Handle {
     }
 }
 
-fn read_game() -> Option<Vec<u8>> {
+/// One GET on an open connection. `Err` means the transport failed (worth reconnecting);
+/// `Ok(None)` means the server answered without a usable game state.
+fn request(connection: &Handle) -> Result<Option<Vec<u8>>, ()> {
     let null = PCWSTR::null();
     unsafe {
-        let session = Handle::new(WinHttpOpen(
-            w!("Minimal Mayhem Overlay"),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
-            null,
-            null,
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, 250, 250, 250, 250).ok()?;
-        let connection = Handle::new(WinHttpConnect(session.0, w!("127.0.0.1"), 2999, 0))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
             w!("GET"),
@@ -134,7 +260,8 @@ fn read_game() -> Option<Vec<u8>> {
             null,
             ptr::null(),
             WINHTTP_FLAG_SECURE,
-        ))?;
+        ))
+        .ok_or(())?;
         // League uses a self-signed cert. Keep the exception on this one loopback request.
         let local_cert = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
         let disabled =
@@ -144,15 +271,15 @@ fn read_game() -> Option<Vec<u8>> {
             WINHTTP_OPTION_DISABLE_FEATURE,
             Some(&disabled.to_ne_bytes()),
         )
-        .ok()?;
+        .map_err(|_| ())?;
         WinHttpSetOption(
             Some(request.0),
             WINHTTP_OPTION_SECURITY_FLAGS,
             Some(&local_cert.to_ne_bytes()),
         )
-        .ok()?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
-        WinHttpReceiveResponse(request.0, ptr::null_mut()).ok()?;
+        .map_err(|_| ())?;
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|_| ())?;
+        WinHttpReceiveResponse(request.0, ptr::null_mut()).map_err(|_| ())?;
         let mut status = 0u32;
         let mut size = size_of::<u32>() as u32;
         WinHttpQueryHeaders(
@@ -163,9 +290,9 @@ fn read_game() -> Option<Vec<u8>> {
             &mut size,
             ptr::null_mut(),
         )
-        .ok()?;
+        .map_err(|_| ())?;
         if status != 200 {
-            return None;
+            return Ok(None);
         }
         let mut body = Vec::new();
         let mut buffer = [0; 8192];
@@ -177,13 +304,13 @@ fn read_game() -> Option<Vec<u8>> {
                 buffer.len() as u32,
                 &mut read,
             )
-            .ok()?;
+            .map_err(|_| ())?;
             if read == 0 {
-                return Some(body);
+                return Ok(Some(body));
             }
             body.extend_from_slice(&buffer[..read as usize]);
         }
-        None
+        Ok(None)
     }
 }
 
@@ -228,5 +355,84 @@ mod tests {
         let (champion, loadout) = snapshot_from_response(&data, response).unwrap();
         assert_eq!(champion, "monkeyking");
         assert!(loadout.items.is_empty() && loadout.enemies.is_empty());
+    }
+
+    #[test]
+    fn parses_live_game_state() {
+        let data: Dataset = serde_json::from_str(include_str!("../data/augments.json")).unwrap();
+        let response = br#"{
+            "activePlayer":{"riotId":"Local#NA1","currentGold":1234.5},
+            "gameData":{"gameTime":61.25},
+            "allPlayers":[
+                {"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Lucian","team":"ORDER","isDead":true},
+                {"riotId":"Enemy#NA1","rawChampionName":"game_character_displayname_Lux","team":"CHAOS","isDead":false}
+            ]
+        }"#;
+        let (_, loadout) = snapshot_from_response(&data, response).unwrap();
+        assert!(loadout.is_dead);
+        assert_eq!(loadout.game_time, 61.25);
+        assert_eq!(loadout.current_gold, 1234.5);
+        assert!(loadout.in_shop_window());
+
+        let alive = br#"{
+            "activePlayer":{"riotId":"Local#NA1","currentGold":10},
+            "gameData":{"gameTime":300.0},
+            "allPlayers":[{"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Lucian","team":"ORDER"}]
+        }"#;
+        let (_, loadout) = snapshot_from_response(&data, alive).unwrap();
+        assert!(!loadout.is_dead && !loadout.in_shop_window());
+    }
+
+    #[test]
+    fn live_state_defaults_when_omitted() {
+        let data: Dataset = serde_json::from_str(include_str!("../data/augments.json")).unwrap();
+        let response = br#"{
+            "activePlayer":{"summonerName":"Local"},
+            "allPlayers":[{"summonerName":"Local","championName":"Ashe"}]
+        }"#;
+        let (_, loadout) = snapshot_from_response(&data, response).unwrap();
+        assert!(!loadout.is_dead);
+        assert_eq!(loadout.game_time, 0.0);
+        assert_eq!(loadout.current_gold, 0.0);
+    }
+
+    #[test]
+    fn identical_responses_are_skipped_until_reset() {
+        let data: Dataset = serde_json::from_str(include_str!("../data/augments.json")).unwrap();
+        let response = br#"{
+            "activePlayer":{"riotId":"Local#NA1"},
+            "allPlayers":[{"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Ashe","team":"ORDER"}]
+        }"#
+        .to_vec();
+        let mut client = LiveClient::new();
+        assert!(matches!(
+            client.ingest(&data, response.clone()),
+            PollSnapshot::Updated("ashe", _)
+        ));
+        assert_eq!(
+            client.ingest(&data, response.clone()),
+            PollSnapshot::Unchanged
+        );
+        assert_eq!(
+            client.ingest(&data, response.clone()),
+            PollSnapshot::Unchanged
+        );
+        client.reset();
+        assert!(matches!(
+            client.ingest(&data, response.clone()),
+            PollSnapshot::Updated("ashe", _)
+        ));
+        // An unusable body reports no game and forgets the last response.
+        assert_eq!(client.ingest(&data, b"{}".to_vec()), PollSnapshot::NoGame);
+        assert!(matches!(
+            client.ingest(&data, response),
+            PollSnapshot::Updated("ashe", _)
+        ));
+    }
+
+    #[test]
+    fn live_client_can_move_to_a_worker_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<LiveClient>();
     }
 }
