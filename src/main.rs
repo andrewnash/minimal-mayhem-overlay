@@ -68,6 +68,7 @@ const MAX_SAMPLE_FILES: usize = 600;
 const BUILD_TOP: i32 = 80;
 const BUILD_WIDTH: i32 = 640;
 const BUILD_COMPACT_WIDTH: i32 = 460;
+const BUILD_MAX_ROWS: i32 = 10;
 const BUILD_ROW: i32 = 24;
 const BUILD_PAD: i32 = 12;
 const BADGE_HEIGHT: i32 = 34;
@@ -92,6 +93,7 @@ thread_local! {
     static SHOW_BUILDS: Cell<bool> = const { Cell::new(true) };
     static BUILD_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
     static BUILD_ROWS: RefCell<Vec<BuildLine>> = const { RefCell::new(Vec::new()) };
+    static BUILD_COMPACT: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Header {
@@ -525,6 +527,7 @@ fn run(check_ocr: bool) -> Result<()> {
             .ok();
         if let Some(tray) = &tray
             && !std::env::args().any(|arg| arg == tray::STARTUP_FLAG)
+            && foreground_game().is_none()
         {
             tray.notify(
                 "Running in the background",
@@ -567,6 +570,8 @@ fn run(check_ocr: bool) -> Result<()> {
             lane: builds::LaneOverride::Auto,
             compact_override: None,
             build_shown: false,
+            build_rect: None,
+            offer_rect: None,
             rendered: None,
             last_offer: None,
             offer_shown: false,
@@ -656,6 +661,8 @@ struct App {
     /// `Some(true)` forces the one-line panel, `Some(false)` the full one; `None` picks by game state.
     compact_override: Option<bool>,
     build_shown: bool,
+    build_rect: Option<RECT>,
+    offer_rect: Option<RECT>,
     rendered: Option<RenderedBuild>,
     last_offer: Option<OfferState>,
     offer_shown: bool,
@@ -705,8 +712,8 @@ impl App {
     fn lose_focus(&mut self) {
         self.game = None;
         self.set_hotkeys(false);
-        self.hide_offer();
-        self.hide_build();
+        self.clear_offer(true);
+        self.hide_build(true);
         self.last_offer = None;
         self.rendered = None;
         self.shared.update(|control| control.focused_game = None);
@@ -770,7 +777,7 @@ impl App {
                 if show {
                     self.redraw_build();
                 } else {
-                    self.hide_build();
+                    self.hide_build(false);
                 }
                 let _ = unsafe { InvalidateRect(Some(self.overlay), None, false) };
                 println!("Build options {}", if show { "on" } else { "off" });
@@ -970,20 +977,40 @@ impl App {
     }
 
     fn hide_offer(&mut self) {
-        unsafe {
-            let _ = KillTimer(Some(self.overlay), 1);
-            if self.offer_shown {
-                let _ = ShowWindow(self.overlay, SW_HIDE);
-            }
-        }
-        self.offer_shown = false;
+        self.clear_offer(false);
     }
 
-    fn hide_build(&mut self) {
-        if self.build_shown {
-            let _ = unsafe { ShowWindow(self.build_overlay, SW_HIDE) };
+    /// Clears augment badges. While League is focused, paints the transparent color key instead of
+    /// calling `ShowWindow(SW_HIDE)` so Windows never drops League's `ClipCursor` mouse border.
+    fn clear_offer(&mut self, hide_window: bool) {
+        unsafe {
+            let _ = KillTimer(Some(self.overlay), 1);
+            BADGES.with_borrow_mut(Vec::clear);
+            HEADER.replace(None);
+            if hide_window {
+                if self.offer_shown {
+                    let _ = ShowWindow(self.overlay, SW_HIDE);
+                }
+                self.offer_shown = false;
+                self.offer_rect = None;
+            } else if self.offer_shown {
+                let _ = InvalidateRect(Some(self.overlay), None, false);
+            }
         }
-        self.build_shown = false;
+    }
+
+    /// Clears the build panel. While League is focused, paints transparent instead of `SW_HIDE`.
+    fn hide_build(&mut self, hide_window: bool) {
+        BUILD_ROWS.with_borrow_mut(Vec::clear);
+        if hide_window {
+            if self.build_shown {
+                let _ = unsafe { ShowWindow(self.build_overlay, SW_HIDE) };
+            }
+            self.build_shown = false;
+            self.build_rect = None;
+        } else if self.build_shown {
+            let _ = unsafe { InvalidateRect(Some(self.build_overlay), None, false) };
+        }
     }
 
     /// The "No augment cards found" notice timed out.
@@ -996,7 +1023,7 @@ impl App {
             return;
         };
         if !SHOW_BUILDS.get() {
-            self.hide_build();
+            self.hide_build(false);
             return;
         }
         let Some(champion) = self.champion.clone() else {
@@ -1018,16 +1045,23 @@ impl App {
         match rows {
             Some(rows) => {
                 match unsafe {
-                    show_build(self.build_overlay, game, rows, compact, self.build_shown)
+                    show_build(
+                        self.build_overlay,
+                        game,
+                        rows,
+                        compact,
+                        &mut self.build_shown,
+                        &mut self.build_rect,
+                    )
                 } {
-                    Ok(shown) => self.build_shown = shown,
+                    Ok(()) => {}
                     Err(error) => {
                         eprintln!("Could not show the build panel: {error}");
-                        self.hide_build();
+                        self.hide_build(true);
                     }
                 }
             }
-            None => self.hide_build(),
+            None => self.hide_build(false),
         }
     }
 
@@ -1134,21 +1168,36 @@ impl App {
             None
         });
         BADGES.replace(badges);
+        let target = RECT {
+            left: area.left,
+            top: area.top + height * BADGE_CENTER_Y_PERCENT / 100
+                - BADGE_HEIGHT / 2
+                - HEADER_HEIGHT,
+            right: area.left + width,
+            bottom: area.top + height * BADGE_CENTER_Y_PERCENT / 100 - BADGE_HEIGHT / 2
+                + HINT_TOP
+                + HINT_HEIGHT,
+        };
         unsafe {
-            let shown = SetWindowPos(
-                self.overlay,
-                Some(HWND_TOPMOST),
-                area.left,
-                area.top + height * BADGE_CENTER_Y_PERCENT / 100 - BADGE_HEIGHT / 2 - HEADER_HEIGHT,
-                width,
-                HEADER_HEIGHT + HINT_TOP + HINT_HEIGHT,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            if let Err(error) = shown {
-                eprintln!("Could not show the augment badges: {error}");
-                return;
+            if !self.offer_shown || self.offer_rect != Some(target) {
+                let shown = preserve_clip_cursor(|| {
+                    SetWindowPos(
+                        self.overlay,
+                        Some(HWND_TOPMOST),
+                        target.left,
+                        target.top,
+                        target.right - target.left,
+                        target.bottom - target.top,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                });
+                if let Err(error) = shown {
+                    eprintln!("Could not show the augment badges: {error}");
+                    return;
+                }
+                report_visibility(self.overlay);
+                self.offer_rect = Some(target);
             }
-            report_visibility(self.overlay);
             let _ = InvalidateRect(Some(self.overlay), None, false);
             if recognized == 0 {
                 // Nothing to track: the empty notice clears itself.
@@ -1380,43 +1429,71 @@ unsafe fn report_visibility(overlay: HWND) {
     }
 }
 
-/// Pins the item-build panel to the game's top-right corner. Returns whether it is showing.
+/// Runs a window-positioning call without letting Windows clear League's `ClipCursor` border.
+unsafe fn preserve_clip_cursor<T>(action: impl FnOnce() -> T) -> T {
+    unsafe {
+        let mut before = RECT::default();
+        let had_clip = GetClipCursor(&mut before).is_ok();
+        let result = action();
+        if had_clip {
+            let mut after = RECT::default();
+            if GetClipCursor(&mut after).is_ok() && after != before {
+                let _ = ClipCursor(Some(&before));
+            }
+        }
+        result
+    }
+}
+
+/// Pins the item-build panel to the game's top-right corner once, then repaints in place so
+/// compact/expanded switches never call `SetWindowPos` or disrupt League's mouse clip border.
 unsafe fn show_build(
     build_overlay: HWND,
     game: HWND,
     rows: Vec<BuildLine>,
     compact: bool,
-    was_shown: bool,
-) -> Result<bool> {
+    was_shown: &mut bool,
+    shown_rect: &mut Option<RECT>,
+) -> Result<()> {
     let area = unsafe { game_area(game)? };
-    let full_width = if compact {
-        BUILD_COMPACT_WIDTH
-    } else {
-        BUILD_WIDTH
-    };
-    let width = full_width.min(area.right - area.left - 32);
-    let height = BUILD_PAD * 2 + rows.len() as i32 * BUILD_ROW;
-    if width <= 0 || area.bottom - area.top < BUILD_TOP + height + 32 {
-        return Ok(false);
+    let width = BUILD_WIDTH.min(area.right - area.left - 32);
+    let max_height = BUILD_PAD * 2 + BUILD_MAX_ROWS * BUILD_ROW;
+    let height = max_height.min(area.bottom - area.top - BUILD_TOP - 32);
+    if width <= 0 || height < BUILD_PAD * 2 + BUILD_ROW {
+        BUILD_ROWS.with_borrow_mut(Vec::clear);
+        return Ok(());
     }
+    let target = RECT {
+        left: area.right - width - 16,
+        top: area.top + BUILD_TOP,
+        right: area.right - 16,
+        bottom: area.top + BUILD_TOP + height,
+    };
     BUILD_ROWS.replace(rows);
+    BUILD_COMPACT.set(compact);
     unsafe {
-        SetWindowPos(
-            build_overlay,
-            Some(HWND_TOPMOST),
-            area.right - width - 16,
-            area.top + BUILD_TOP,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )?;
-        report_visibility(build_overlay);
+        if !*was_shown || *shown_rect != Some(target) {
+            preserve_clip_cursor(|| {
+                SetWindowPos(
+                    build_overlay,
+                    Some(HWND_TOPMOST),
+                    target.left,
+                    target.top,
+                    target.right - target.left,
+                    target.bottom - target.top,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            })?;
+            report_visibility(build_overlay);
+            *shown_rect = Some(target);
+        }
         let _ = InvalidateRect(Some(build_overlay), None, false);
     }
-    if !was_shown {
+    if !*was_shown {
+        *was_shown = true;
         println!("Build panel shown.");
     }
-    Ok(true)
+    Ok(())
 }
 
 unsafe fn game_area(game: HWND) -> Result<RECT> {
@@ -1635,13 +1712,25 @@ unsafe fn draw_build(dc: HDC, area: &RECT, rows: &mut [BuildLine]) {
         return;
     }
     let last = rows.len() - 1;
+    let width = if BUILD_COMPACT.get() {
+        BUILD_COMPACT_WIDTH.min(area.right - area.left)
+    } else {
+        area.right - area.left
+    };
+    let height = (BUILD_PAD * 2 + rows.len() as i32 * BUILD_ROW).min(area.bottom - area.top);
+    let plate = RECT {
+        left: area.right - width,
+        top: area.top,
+        right: area.right,
+        bottom: area.top + height,
+    };
     unsafe {
-        rounded_plate(dc, area, PLATE_BORDER, 1);
+        rounded_plate(dc, &plate, PLATE_BORDER, 1);
         for (index, row) in rows.iter_mut().enumerate() {
-            let top = BUILD_PAD + index as i32 * BUILD_ROW;
+            let top = plate.top + BUILD_PAD + index as i32 * BUILD_ROW;
             let mut rect = RECT {
-                left: 16,
-                right: area.right - 16,
+                left: plate.left + 16,
+                right: plate.right - 16,
                 top,
                 bottom: top + BUILD_ROW,
             };

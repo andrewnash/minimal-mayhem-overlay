@@ -612,6 +612,9 @@ impl Scanner {
                 }
                 self.empty_streak = 0;
                 self.card_hashes = hashes;
+                if cards == self.cards {
+                    return Ok(OfferEvent::Unchanged);
+                }
                 self.cards = cards;
                 self.samples = samples;
                 Ok(self.updated(count))
