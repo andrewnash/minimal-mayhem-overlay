@@ -11,9 +11,13 @@ use std::{fs, path::Path, slice};
 
 use crate::tiers::{CardStats, Tiers};
 
-pub fn english_ocr() -> Result<OcrEngine> {
+/// Creates `count` independent `OcrEngine` instances so each card can run `RecognizeAsync`
+/// concurrently (a single `OcrEngine` rejects overlapping calls with `0x80004004`).
+pub fn english_ocr_pool(count: usize) -> Result<Vec<OcrEngine>> {
     let english = Language::CreateLanguage(&HSTRING::from("en-US"))?;
-    OcrEngine::TryCreateFromLanguage(&english)
+    (0..count.max(1))
+        .map(|_| OcrEngine::TryCreateFromLanguage(&english))
+        .collect()
 }
 
 /// Offers show three cards, or four with an extra-choice effect.
@@ -329,54 +333,67 @@ pub fn any_miss(samples: &[Sample]) -> bool {
 /// One card read for [`ocr_crops_parallel`]: the caller's tag and what OCR made of it.
 pub type CardRead = (usize, Option<CardStats>, Sample);
 
-/// Reads every `(tag, BGRA pixels, width, height)` crop. All `RecognizeAsync` calls are started
-/// before any is joined, so Windows OCR works on them concurrently.
+/// Reads every `(tag, BGRA pixels, width, height)` crop. Each crop uses its own `OcrEngine`
+/// instance from `engines` so Windows OCR runs concurrently without `0x80004004` ("Another
+/// RecognizeAsync operation is already running!").
 pub fn ocr_crops_parallel(
-    engine: &OcrEngine,
+    engines: &[OcrEngine],
     tiers: &Tiers,
     crops: Vec<(usize, Vec<u8>, i32, i32)>,
 ) -> Result<Vec<CardRead>> {
-    let mut pending = Vec::with_capacity(crops.len());
-    for (tag, pixels, width, height) in crops {
-        let writer = DataWriter::new()?;
-        writer.WriteBytes(&pixels)?;
-        let buffer = writer.DetachBuffer()?;
-        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-            &buffer,
-            BitmapPixelFormat::Bgra8,
-            width,
-            height,
-            BitmapAlphaMode::Ignore,
-        )?;
-        let operation = engine.RecognizeAsync(&bitmap)?;
-        pending.push((tag, pixels, width, height, operation));
+    if engines.is_empty() || crops.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut reads = Vec::with_capacity(pending.len());
-    for (tag, pixels, width, height, operation) in pending {
-        let result = operation.join()?;
-        let mut lines = Vec::new();
-        for line in result.Lines()? {
-            lines.push(line.Text()?.to_string_lossy());
-        }
-        let stats = best_title(tiers, &lines);
-        reads.push((
-            tag,
-            stats,
-            Sample {
-                pixels,
+    let mut reads = Vec::with_capacity(crops.len());
+    let mut iter = crops.into_iter();
+    loop {
+        let mut pending = Vec::new();
+        for engine in engines {
+            let Some((tag, pixels, width, height)) = iter.next() else {
+                break;
+            };
+            let writer = DataWriter::new()?;
+            writer.WriteBytes(&pixels)?;
+            let buffer = writer.DetachBuffer()?;
+            let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+                &buffer,
+                BitmapPixelFormat::Bgra8,
                 width,
                 height,
-                lines,
-                matched: stats.is_some(),
-            },
-        ));
+                BitmapAlphaMode::Ignore,
+            )?;
+            let operation = engine.RecognizeAsync(&bitmap)?;
+            pending.push((tag, pixels, width, height, operation));
+        }
+        if pending.is_empty() {
+            break;
+        }
+        for (tag, pixels, width, height, operation) in pending {
+            let result = operation.join()?;
+            let mut lines = Vec::new();
+            for line in result.Lines()? {
+                lines.push(line.Text()?.to_string_lossy());
+            }
+            let stats = best_title(tiers, &lines);
+            reads.push((
+                tag,
+                stats,
+                Sample {
+                    pixels,
+                    width,
+                    height,
+                    lines,
+                    matched: stats.is_some(),
+                },
+            ));
+        }
     }
     Ok(reads)
 }
 
 /// Reads the given card slots of a `count`-card layout from an already captured strip.
 fn ocr_cards(
-    engine: &OcrEngine,
+    engines: &[OcrEngine],
     tiers: &Tiers,
     strip: &StripView,
     game: RECT,
@@ -396,13 +413,13 @@ fn ocr_cards(
             ))
         })
         .collect();
-    ocr_crops_parallel(engine, tiers, crops)
+    ocr_crops_parallel(engines, tiers, crops)
 }
 
 /// What the probe card (index 1) of each layout read, in `CARD_COUNTS` order. A wrong layout's
 /// crop straddles two titles and reads nothing.
 fn probe_layouts(
-    engine: &OcrEngine,
+    engines: &[OcrEngine],
     tiers: &Tiers,
     strip: &StripView,
     game: RECT,
@@ -420,7 +437,7 @@ fn probe_layouts(
             ))
         })
         .collect();
-    let mut reads = ocr_crops_parallel(engine, tiers, crops)?;
+    let mut reads = ocr_crops_parallel(engines, tiers, crops)?;
     reads.sort_by_key(|read| read.0);
     Ok(reads)
 }
@@ -429,7 +446,7 @@ type Cards = (Vec<Option<CardStats>>, Vec<Sample>);
 
 /// Reads a whole `count`-card offer, reusing the already read probe card (index 1).
 fn read_offer(
-    engine: &OcrEngine,
+    engines: &[OcrEngine],
     tiers: &Tiers,
     strip: &StripView,
     game: RECT,
@@ -440,7 +457,7 @@ fn read_offer(
     let mut cards = vec![None; count];
     let mut samples = vec![Sample::default(); count];
     (cards[1], samples[1]) = probe;
-    for (index, stats, sample) in ocr_cards(engine, tiers, strip, game, count, &rest)? {
+    for (index, stats, sample) in ocr_cards(engines, tiers, strip, game, count, &rest)? {
         cards[index] = stats;
         samples[index] = sample;
     }
@@ -522,7 +539,7 @@ pub enum OfferEvent {
 
 /// Stateful offer tracker for the polling loop: one `BitBlt` per poll, OCR only when needed.
 pub struct Scanner {
-    engine: OcrEngine,
+    engines: Vec<OcrEngine>,
     capturer: StripCapturer,
     active_count: Option<usize>,
     card_hashes: Vec<u64>,
@@ -534,9 +551,9 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    pub fn new(engine: OcrEngine) -> Self {
+    pub fn new(engines: Vec<OcrEngine>) -> Self {
         Self {
-            engine,
+            engines,
             capturer: StripCapturer::new(),
             active_count: None,
             card_hashes: Vec::new(),
@@ -579,7 +596,7 @@ impl Scanner {
                 let mut cards = self.cards.clone();
                 let mut samples = self.samples.clone();
                 for (index, stats, sample) in
-                    ocr_cards(&self.engine, tiers, &strip, game, count, &changed)?
+                    ocr_cards(&self.engines, tiers, &strip, game, count, &changed)?
                 {
                     cards[index] = stats;
                     samples[index] = sample;
@@ -611,14 +628,15 @@ impl Scanner {
                 }
                 self.last_idle_hash = hash;
                 self.idle_skips = 0;
-                let Some((count, probe)) = probe_layouts(&self.engine, tiers, &strip, game)?
+                let Some((count, probe)) = probe_layouts(&self.engines, tiers, &strip, game)?
                     .into_iter()
                     .find(|(_, stats, _)| stats.is_some())
                     .map(|(count, stats, sample)| (count, (stats, sample)))
                 else {
                     return Ok(OfferEvent::Unchanged);
                 };
-                let (cards, samples) = read_offer(&self.engine, tiers, &strip, game, count, probe)?;
+                let (cards, samples) =
+                    read_offer(&self.engines, tiers, &strip, game, count, probe)?;
                 let hashes = card_hashes(&strip, game, count);
                 self.open(hashes, count, cards, samples);
                 Ok(self.updated(count))
@@ -632,7 +650,7 @@ impl Scanner {
         let Some(strip) = self.capturer.capture_strip(game) else {
             return Ok((3, vec![None; 3], vec![Sample::default(); 3]));
         };
-        let mut probes = probe_layouts(&self.engine, tiers, &strip, game)?;
+        let mut probes = probe_layouts(&self.engines, tiers, &strip, game)?;
         let chosen = probes
             .iter()
             .position(|(_, stats, _)| stats.is_some())
@@ -644,7 +662,7 @@ impl Scanner {
             }
             None => (3, (None, Sample::default())),
         };
-        let (cards, samples) = read_offer(&self.engine, tiers, &strip, game, count, probe)?;
+        let (cards, samples) = read_offer(&self.engines, tiers, &strip, game, count, probe)?;
         if cards.iter().any(Option::is_some) {
             let hashes = card_hashes(&strip, game, count);
             self.open(hashes, count, cards.clone(), samples.clone());
@@ -885,6 +903,27 @@ mod tests {
         };
         let resized = capturer.capture_strip(bigger).unwrap();
         assert_eq!(resized.pixels.len(), offer_len(resized.rect));
+    }
+
+    #[test]
+    fn parallel_ocr_pool_runs_concurrent_crops_without_collision() {
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+            );
+        }
+        let Ok(engines) = english_ocr_pool(4) else {
+            return;
+        };
+        let data = crate::tiers::Dataset::load();
+        let tiers = data.tiers();
+        // Run 4 concurrent crops (including more than 1 engine) to catch 0x80004004 collisions.
+        let crops: Vec<_> = (0..4)
+            .map(|i| (i, vec![30u8; 64 * 32 * 4], 64, 32))
+            .collect();
+        let reads = ocr_crops_parallel(&engines, &tiers, crops)
+            .expect("independent OcrEngine pool must run RecognizeAsync concurrently");
+        assert_eq!(reads.len(), 4);
     }
 
     #[test]

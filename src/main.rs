@@ -262,9 +262,9 @@ fn spawn_worker(shared: &Arc<Shared>) -> std::result::Result<String, String> {
         .spawn(move || {
             let setup = (|| -> Result<(scan::Scanner, String)> {
                 unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-                let engine = scan::english_ocr()?;
-                let language = engine.RecognizerLanguage()?.LanguageTag()?.to_string();
-                Ok((scan::Scanner::new(engine), language))
+                let engines = scan::english_ocr_pool(*scan::CARD_COUNTS.last().unwrap_or(&4))?;
+                let language = engines[0].RecognizerLanguage()?.LanguageTag()?.to_string();
+                Ok((scan::Scanner::new(engines), language))
             })();
             match setup {
                 Ok((scanner, language)) => {
@@ -454,10 +454,10 @@ fn main() {
     if check_ocr {
         tray::use_parent_console();
     } else {
-        tray::redirect_logs();
         if tray::already_running() {
             return;
         }
+        tray::redirect_logs();
     }
     if let Err(error) = run(check_ocr) {
         eprintln!("Minimal Mayhem Overlay stopped: {error}");
@@ -479,10 +479,10 @@ impl Drop for HookGuard {
 fn run(check_ocr: bool) -> Result<()> {
     if check_ocr {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-        let engine = scan::english_ocr().inspect_err(|_| eprintln!("{OCR_HELP}"))?;
+        let engines = scan::english_ocr_pool(1).inspect_err(|_| eprintln!("{OCR_HELP}"))?;
         println!(
             "Windows OCR ready ({})",
-            engine.RecognizerLanguage()?.LanguageTag()?
+            engines[0].RecognizerLanguage()?.LanguageTag()?
         );
         return Ok(());
     }
