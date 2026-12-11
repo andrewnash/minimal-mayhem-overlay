@@ -1,20 +1,33 @@
+use std::{collections::HashMap, sync::OnceLock};
 use windows::Win32::Graphics::Gdi::*;
 
 pub const SIZE: i32 = 20;
 const PIXEL_BYTES: usize = (SIZE * SIZE * 4) as usize;
 pub type Icon = &'static [u8; PIXEL_BYTES];
 
-pub fn find(name: &str) -> Option<Icon> {
-    let mut atlas = include_bytes!("../data/item-icons.bin").as_slice();
-    while let Some((&length, rest)) = atlas.split_first() {
-        let (key, rest) = rest.split_at_checked(length.into())?;
-        let (pixels, rest) = rest.split_at_checked(PIXEL_BYTES)?;
-        if key.eq_ignore_ascii_case(name.as_bytes()) {
-            return pixels.try_into().ok();
+fn index() -> &'static HashMap<String, Icon> {
+    static INDEX: OnceLock<HashMap<String, Icon>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::with_capacity(256);
+        let mut atlas = include_bytes!("../data/item-icons.bin").as_slice();
+        while let Some((&length, rest)) = atlas.split_first() {
+            let Some((key, rest)) = rest.split_at_checked(length.into()) else {
+                break;
+            };
+            let Some((pixels, rest)) = rest.split_at_checked(PIXEL_BYTES) else {
+                break;
+            };
+            if let (Ok(name), Ok(icon)) = (std::str::from_utf8(key), pixels.try_into()) {
+                map.insert(name.to_ascii_lowercase(), icon);
+            }
+            atlas = rest;
         }
-        atlas = rest;
-    }
-    None
+        map
+    })
+}
+
+pub fn find(name: &str) -> Option<Icon> {
+    index().get(&name.to_ascii_lowercase()).copied()
 }
 
 fn bitmap_info() -> BITMAPINFO {

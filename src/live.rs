@@ -28,6 +28,7 @@ pub struct LiveClient {
     connection: Option<Handle>,
     session: Option<Handle>,
     last_raw: Vec<u8>,
+    last_state: Option<(String, Loadout)>,
 }
 
 impl LiveClient {
@@ -35,20 +36,31 @@ impl LiveClient {
         Self::default()
     }
 
-    /// Fetch the game state, skipping JSON parsing when the response is unchanged.
+    /// Fetch the game state, skipping UI updates when neither the raw response nor build-relevant
+    /// game state changed (e.g. only `gameTime` or `currentGold` ticked).
     pub fn poll<'a>(&mut self, data: &'a Dataset) -> PollSnapshot<'a> {
         match self.fetch() {
             Some(raw) => self.ingest(data, raw),
             None => {
                 self.last_raw.clear();
+                self.last_state = None;
                 PollSnapshot::NoGame
             }
         }
     }
 
+    /// True when the last successful snapshot was inside a shop window (dead or opening 45s),
+    /// used by the live-poller thread to switch to a faster 500 ms cadence.
+    pub fn in_shop_window(&self) -> bool {
+        self.last_state
+            .as_ref()
+            .is_some_and(|(_, loadout)| loadout.in_shop_window())
+    }
+
     /// Forget the previous response so the next poll parses afresh.
     pub fn reset(&mut self) {
         self.last_raw.clear();
+        self.last_state = None;
     }
 
     fn ingest<'a>(&mut self, data: &'a Dataset, raw: Vec<u8>) -> PollSnapshot<'a> {
@@ -58,10 +70,21 @@ impl LiveClient {
         match snapshot_from_response(data, &raw) {
             Some((champion, loadout)) => {
                 self.last_raw = raw;
-                PollSnapshot::Updated(champion, loadout)
+                let unchanged = self.last_state.as_ref().is_some_and(|(prev_champ, prev)| {
+                    prev_champ == champion
+                        && prev.same_build_inputs(&loadout)
+                        && prev.in_shop_window() == loadout.in_shop_window()
+                });
+                self.last_state = Some((champion.to_string(), loadout.clone()));
+                if unchanged {
+                    PollSnapshot::Unchanged
+                } else {
+                    PollSnapshot::Updated(champion, loadout)
+                }
             }
             None => {
                 self.last_raw.clear();
+                self.last_state = None;
                 PollSnapshot::NoGame
             }
         }
@@ -429,6 +452,51 @@ mod tests {
             client.ingest(&data, response),
             PollSnapshot::Updated("ashe", _)
         ));
+    }
+
+    #[test]
+    fn semantic_diff_ignores_ticking_clock_and_gold_but_catches_buys_and_death() {
+        let data: Dataset = serde_json::from_str(include_str!("../data/augments.json")).unwrap();
+        let mut client = LiveClient::new();
+        let tick1 = br#"{
+            "activePlayer":{"riotId":"Local#NA1","currentGold":500.0},
+            "gameData":{"gameTime":100.0},
+            "allPlayers":[{"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Ashe","team":"ORDER","isDead":false,"items":[{"itemID":3006}]}]
+        }"#
+        .to_vec();
+        let tick2 = br#"{
+            "activePlayer":{"riotId":"Local#NA1","currentGold":535.2},
+            "gameData":{"gameTime":103.4},
+            "allPlayers":[{"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Ashe","team":"ORDER","isDead":false,"items":[{"itemID":3006}]}]
+        }"#
+        .to_vec();
+        let bought = br#"{
+            "activePlayer":{"riotId":"Local#NA1","currentGold":100.0},
+            "gameData":{"gameTime":106.0},
+            "allPlayers":[{"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Ashe","team":"ORDER","isDead":false,"items":[{"itemID":3006},{"itemID":3031}]}]
+        }"#
+        .to_vec();
+        let died = br#"{
+            "activePlayer":{"riotId":"Local#NA1","currentGold":100.0},
+            "gameData":{"gameTime":110.0},
+            "allPlayers":[{"riotId":"Local#NA1","rawChampionName":"game_character_displayname_Ashe","team":"ORDER","isDead":true,"items":[{"itemID":3006},{"itemID":3031}]}]
+        }"#
+        .to_vec();
+        assert!(matches!(
+            client.ingest(&data, tick1),
+            PollSnapshot::Updated("ashe", _)
+        ));
+        assert!(!client.in_shop_window());
+        assert_eq!(client.ingest(&data, tick2), PollSnapshot::Unchanged);
+        assert!(matches!(
+            client.ingest(&data, bought),
+            PollSnapshot::Updated("ashe", _)
+        ));
+        assert!(matches!(
+            client.ingest(&data, died),
+            PollSnapshot::Updated("ashe", _)
+        ));
+        assert!(client.in_shop_window());
     }
 
     #[test]

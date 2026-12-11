@@ -3,6 +3,7 @@
 
 mod builds;
 mod diag;
+mod dxgi;
 mod icons;
 mod live;
 mod scan;
@@ -57,12 +58,13 @@ const AUTO_DIAG_GAP: Duration = Duration::from_secs(60);
 const WM_FOCUS_CHANGED: u32 = WM_APP + 4;
 /// Posted to the UI thread whenever the worker queues an event.
 const WM_WORKER_EVENT: u32 = WM_APP + 5;
-/// How often the worker looks for an augment offer while League is focused.
-const OFFER_TICK: Duration = Duration::from_millis(200);
-/// How often the worker rereads your items and the enemy team while League is focused, and how
-/// soon it retries while no champion is known yet.
+/// How often the scanner checks for an augment offer while idle vs. while an offer is open.
+const OFFER_IDLE_TICK: Duration = Duration::from_millis(50);
+const OFFER_ACTIVE_TICK: Duration = Duration::from_millis(33);
+/// How often the dedicated live-client thread rereads your items and enemy team: fast while
+/// shopping (dead or opening 45s) or searching for your champion, relaxed during combat.
 const LIVE_POLL: Duration = Duration::from_secs(3);
-const LIVE_RETRY: Duration = Duration::from_secs(2);
+const LIVE_SHOP_POLL: Duration = Duration::from_millis(500);
 /// How long the "No augment cards found" notice stays up.
 const EMPTY_NOTICE_MS: u32 = 4000;
 /// Minimum time between saved scan samples, and the most sample files kept on disk.
@@ -259,18 +261,16 @@ impl Shared {
 struct Job {
     game: usize,
     manual: Option<ManualScan>,
-    force_live: bool,
     reset_scanner: bool,
     generation: u64,
-    data: Arc<tiers::Dataset>,
     tiers: Arc<tiers::Tiers>,
 }
 
-/// Starts the worker and waits for it to report that Windows OCR works. The OCR engine is created
-/// on the worker's own multithreaded apartment so it never crosses threads.
+/// Starts the scanner worker (OCR + DXGI capture) and the dedicated live-client poller thread.
+/// The OCR engines are created on the scanner's own multithreaded apartment so they never cross threads.
 fn spawn_worker(shared: &Arc<Shared>) -> std::result::Result<String, String> {
     let (ready, started) = mpsc::sync_channel(1);
-    let shared = Arc::clone(shared);
+    let scan_shared = Arc::clone(shared);
     std::thread::Builder::new()
         .name("overlay-worker".into())
         .spawn(move || {
@@ -283,7 +283,7 @@ fn spawn_worker(shared: &Arc<Shared>) -> std::result::Result<String, String> {
             match setup {
                 Ok((scanner, language)) => {
                     let _ = ready.send(Ok(language));
-                    worker_main(&shared, scanner);
+                    worker_main(&scan_shared, scanner);
                 }
                 Err(error) => {
                     let _ = ready.send(Err(error.to_string()));
@@ -291,16 +291,98 @@ fn spawn_worker(shared: &Arc<Shared>) -> std::result::Result<String, String> {
             }
         })
         .map_err(|error| error.to_string())?;
-    started
+    let language = started
         .recv()
-        .map_err(|_| "the worker thread stopped while starting".to_string())?
+        .map_err(|_| "the worker thread stopped while starting".to_string())??;
+
+    // Dedicated Live Client poller: never blocks screen capture/OCR, polls every 500 ms while
+    // shopping and 3 s in combat, and sleeps at 0% CPU when League is unfocused.
+    let live_shared = Arc::clone(shared);
+    std::thread::Builder::new()
+        .name("overlay-live".into())
+        .spawn(move || live_worker_main(&live_shared))
+        .map_err(|error| error.to_string())?;
+    Ok(language)
+}
+
+fn live_worker_main(shared: &Shared) {
+    let mut live = live::LiveClient::new();
+    let mut session: Option<usize> = None;
+    let mut champion_known = false;
+    let mut last_poll: Option<Instant> = None;
+    loop {
+        let (game, force_live, data) = {
+            let mut control = shared.control();
+            loop {
+                if control.stop {
+                    return;
+                }
+                let Some(game) = control.focused_game else {
+                    if session.take().is_some() {
+                        live.reset();
+                        champion_known = false;
+                        last_poll = None;
+                    }
+                    control = shared
+                        .wake
+                        .wait(control)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                };
+                if session != Some(game) || control.force_live_poll {
+                    let force = std::mem::take(&mut control.force_live_poll);
+                    break (game, force, Arc::clone(&control.data));
+                }
+                let wait = if !champion_known || live.in_shop_window() {
+                    LIVE_SHOP_POLL
+                } else {
+                    LIVE_POLL
+                };
+                let remaining = last_poll
+                    .map(|at| wait.saturating_sub(at.elapsed()))
+                    .unwrap_or(Duration::ZERO);
+                if remaining.is_zero() {
+                    break (game, false, Arc::clone(&control.data));
+                }
+                let (guard, timeout) = shared
+                    .wake
+                    .wait_timeout(control, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                control = guard;
+                if timeout.timed_out() {
+                    if let Some(game) = control.focused_game {
+                        let force = std::mem::take(&mut control.force_live_poll);
+                        break (game, force, Arc::clone(&control.data));
+                    }
+                }
+            }
+        };
+
+        if session != Some(game) {
+            session = Some(game);
+            live.reset();
+            champion_known = false;
+        }
+        if force_live {
+            live.reset();
+        }
+        last_poll = Some(Instant::now());
+        match live.poll(&data) {
+            live::PollSnapshot::Updated(champion, loadout) => {
+                champion_known = true;
+                shared.post(WorkerEvent::LiveUpdated {
+                    champion: champion.to_string(),
+                    loadout,
+                });
+            }
+            live::PollSnapshot::Unchanged => {}
+            live::PollSnapshot::NoGame => champion_known = false,
+        }
+    }
 }
 
 fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
-    let mut live = live::LiveClient::new();
     let mut session: Option<usize> = None;
-    let mut last_live: Option<Instant> = None;
-    let mut champion_known = false;
     let mut last_saved: Option<Instant> = None;
     let mut last_error = String::new();
     loop {
@@ -314,9 +396,6 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                     // League is not focused: forget everything and sleep until woken.
                     if session.take().is_some() {
                         scanner.reset();
-                        live.reset();
-                        last_live = None;
-                        champion_known = false;
                     }
                     control = shared
                         .wake
@@ -324,16 +403,17 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     continue;
                 };
-                if session != Some(game)
-                    || control.manual.is_some()
-                    || control.force_live_poll
-                    || control.reset_scanner
-                {
+                if session != Some(game) || control.manual.is_some() || control.reset_scanner {
                     break game;
                 }
+                let tick = if scanner.is_offer_open() {
+                    OFFER_ACTIVE_TICK
+                } else {
+                    OFFER_IDLE_TICK
+                };
                 let (guard, timeout) = shared
                     .wake
-                    .wait_timeout(control, OFFER_TICK)
+                    .wait_timeout(control, tick)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 control = guard;
                 if timeout.timed_out() {
@@ -343,10 +423,8 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
             Job {
                 game,
                 manual: control.manual.take(),
-                force_live: std::mem::take(&mut control.force_live_poll),
                 reset_scanner: std::mem::take(&mut control.reset_scanner),
                 generation: control.generation,
-                data: Arc::clone(&control.data),
                 tiers: Arc::clone(&control.tiers),
             }
         };
@@ -355,16 +433,9 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
             // A fresh focus: start from scratch so stale hashes never hide an open offer.
             session = Some(job.game);
             scanner.reset();
-            live.reset();
-            last_live = None;
-            champion_known = false;
         }
         if job.reset_scanner {
             scanner.reset();
-        }
-        if job.force_live {
-            live.reset();
-            last_live = None;
         }
 
         let game = HWND(job.game as *mut c_void);
@@ -374,10 +445,7 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                     match scanner.force_scan(&job.tiers, area) {
                         Ok((count, cards, samples)) => {
                             let recognized = cards.iter().flatten().count();
-                            println!("Recognized {recognized}/{count} augment titles.");
-                            // Manual scans always keep their samples, for debugging.
-                            save_samples(&samples, &scan::describe(&samples));
-                            last_saved = Some(Instant::now());
+                            // Post to the UI thread immediately before writing debug samples to disk.
                             shared.post(WorkerEvent::Offer {
                                 generation: job.generation,
                                 count,
@@ -386,6 +454,9 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                                 details: kind == ManualScan::Details,
                                 any_miss: false,
                             });
+                            println!("Recognized {recognized}/{count} augment titles.");
+                            save_samples_async(samples);
+                            last_saved = Some(Instant::now());
                         }
                         Err(error) => log_once(
                             &mut last_error,
@@ -417,12 +488,6 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                             any_miss,
                         }) => {
                             let recognized = cards.iter().flatten().count();
-                            println!("Augment offer: recognized {recognized}/{count} titles.");
-                            // Clean offers cost no disk I/O; only misreads are worth keeping.
-                            if any_miss && last_saved.is_none_or(|at| at.elapsed() >= SAMPLE_GAP) {
-                                save_samples(&samples, &scan::describe(&samples));
-                                last_saved = Some(Instant::now());
-                            }
                             shared.post(WorkerEvent::Offer {
                                 generation: job.generation,
                                 count,
@@ -431,6 +496,12 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                                 details: false,
                                 any_miss,
                             });
+                            println!("Augment offer: recognized {recognized}/{count} titles.");
+                            // Clean offers cost no disk I/O; only misreads are saved off-thread.
+                            if any_miss && last_saved.is_none_or(|at| at.elapsed() >= SAMPLE_GAP) {
+                                save_samples_async(samples);
+                                last_saved = Some(Instant::now());
+                            }
                         }
                         Err(error) => log_once(
                             &mut last_error,
@@ -443,26 +514,6 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                 &mut last_error,
                 format!("Could not locate the League game area: {error}"),
             ),
-        }
-
-        let wait = if champion_known {
-            LIVE_POLL
-        } else {
-            LIVE_RETRY
-        };
-        if last_live.is_none_or(|at| at.elapsed() >= wait) {
-            last_live = Some(Instant::now());
-            match live.poll(&job.data) {
-                live::PollSnapshot::Updated(champion, loadout) => {
-                    champion_known = true;
-                    shared.post(WorkerEvent::LiveUpdated {
-                        champion: champion.to_string(),
-                        loadout,
-                    });
-                }
-                live::PollSnapshot::Unchanged => {}
-                live::PollSnapshot::NoGame => champion_known = false,
-            }
         }
     }
 }
@@ -606,6 +657,7 @@ fn run(check_ocr: bool) -> Result<()> {
             rendered: None,
             last_offer: None,
             offer_shown: false,
+            cached_picks: None,
             hotkeys_on: false,
             generation: 0,
         };
@@ -701,6 +753,8 @@ struct App {
     rendered: Option<RenderedBuild>,
     last_offer: Option<OfferState>,
     offer_shown: bool,
+    /// Cached optional `champion-picks.json` for `(patch, champion)` so `render_offer` never hits disk.
+    cached_picks: Option<(String, String, Option<tiers::ChampionPicks>)>,
     hotkeys_on: bool,
     generation: u64,
 }
@@ -1289,7 +1343,17 @@ impl App {
         let champion = self.champion.as_deref();
         let verdict = data.evaluate_offer(champion, &cards);
         let reroll = !details && verdict.recommend_reroll;
-        let picks = champion.and_then(|name| tiers::ChampionPicks::load(&data.patch, name));
+        let picks = champion.and_then(|name| {
+            let needs_load = match &self.cached_picks {
+                Some((patch, cached_champ, _)) => patch != &data.patch || cached_champ != name,
+                None => true,
+            };
+            if needs_load {
+                let loaded = tiers::ChampionPicks::load(&data.patch, name);
+                self.cached_picks = Some((data.patch.clone(), name.to_string(), loaded));
+            }
+            self.cached_picks.as_ref().and_then(|(_, _, p)| p.as_ref())
+        });
         let centers = scan::card_centers(width, height, count);
         let badges: Vec<Badge> = (0..count)
             .map(|index| {
@@ -1603,6 +1667,16 @@ fn foreground_game() -> Option<HWND> {
     }
 }
 
+/// Writes scan samples on a short-lived background thread so disk I/O never delays badges.
+fn save_samples_async(samples: Vec<scan::Sample>) {
+    let _ = std::thread::Builder::new()
+        .name("overlay-samples".into())
+        .spawn(move || {
+            let read = scan::describe(&samples);
+            save_samples(&samples, &read);
+        });
+}
+
 /// Logs what OCR read and keeps the card crops under %LOCALAPPDATA%\MinimalMayhemOverlay\samples
 /// so misreads from real games can be inspected later.
 fn save_samples(samples: &[scan::Sample], read: &str) {
@@ -1751,6 +1825,61 @@ unsafe fn create_overlay() -> Result<HWND> {
     }
 }
 
+struct PaintResources {
+    font: HFONT,
+    key_brush: HBRUSH,
+    plate_brush: HBRUSH,
+    held_brush: HBRUSH,
+}
+
+impl PaintResources {
+    fn get() -> Self {
+        thread_local! {
+            static CACHE: RefCell<Option<PaintResources>> = const { RefCell::new(None) };
+        }
+        CACHE.with_borrow_mut(|slot| {
+            if let Some(res) = slot {
+                return PaintResources {
+                    font: res.font,
+                    key_brush: res.key_brush,
+                    plate_brush: res.plate_brush,
+                    held_brush: res.held_brush,
+                };
+            }
+            unsafe {
+                let res = PaintResources {
+                    font: CreateFontW(
+                        -16,
+                        0,
+                        0,
+                        0,
+                        FW_BOLD.0 as i32,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET,
+                        OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS,
+                        ANTIALIASED_QUALITY,
+                        0,
+                        w!("Segoe UI"),
+                    ),
+                    key_brush: CreateSolidBrush(COLOR_KEY),
+                    plate_brush: CreateSolidBrush(COLORREF(0x00221b13)),
+                    held_brush: CreateSolidBrush(COLORREF(0x0050d070)),
+                };
+                *slot = Some(PaintResources {
+                    font: res.font,
+                    key_brush: res.key_brush,
+                    plate_brush: res.plate_brush,
+                    held_brush: res.held_brush,
+                });
+                res
+            }
+        })
+    }
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -1762,30 +1891,30 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         let mut paint = PAINTSTRUCT::default();
-        let dc = BeginPaint(hwnd, &mut paint);
-        fill(dc, &paint.rcPaint, COLOR_KEY);
+        let screen_dc = BeginPaint(hwnd, &mut paint);
+        let mut client = RECT::default();
+        let has_client = GetClientRect(hwnd, &mut client).is_ok();
+        let width = (client.right - client.left).max(1);
+        let height = (client.bottom - client.top).max(1);
+        // Double-buffer into an offscreen compatible DC so rapid rerolls and panel switches never flicker.
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let mem_bmp = if !mem_dc.is_invalid() {
+            CreateCompatibleBitmap(screen_dc, width, height)
+        } else {
+            HBITMAP::default()
+        };
+        let (dc, old_bmp) = if !mem_dc.is_invalid() && !mem_bmp.is_invalid() {
+            (mem_dc, Some(SelectObject(mem_dc, mem_bmp.into())))
+        } else {
+            (screen_dc, None)
+        };
+        let res = PaintResources::get();
+        FillRect(dc, &client, res.key_brush);
         SetBkMode(dc, TRANSPARENT);
-        let font = CreateFontW(
-            -16,
-            0,
-            0,
-            0,
-            FW_BOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
-        let previous = SelectObject(dc, font.into());
+        let previous = SelectObject(dc, res.font.into());
         if BUILD_HWND.get() == Some(hwnd) {
-            let mut area = RECT::default();
-            if GetClientRect(hwnd, &mut area).is_ok() {
-                BUILD_ROWS.with_borrow_mut(|rows| draw_build(dc, &area, rows));
+            if has_client {
+                BUILD_ROWS.with_borrow_mut(|rows| draw_build(dc, &client, rows));
             }
         } else {
             BADGES.with_borrow_mut(|badges| {
@@ -1907,7 +2036,16 @@ unsafe extern "system" fn window_proc(
             });
         }
         SelectObject(dc, previous);
-        let _ = DeleteObject(font.into());
+        if let Some(old_bmp) = old_bmp {
+            let _ = BitBlt(screen_dc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+        }
+        if !mem_bmp.is_invalid() {
+            let _ = DeleteObject(mem_bmp.into());
+        }
+        if !mem_dc.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+        }
         let _ = EndPaint(hwnd, &paint);
         LRESULT(0)
     }
@@ -2019,10 +2157,9 @@ fn draw_row_icons(dc: HDC, rect: &mut RECT, icons: &[(icons::Icon, bool)]) {
                 right: rect.left + icons::SIZE + 1,
                 bottom: y + icons::SIZE + 1,
             };
+            let res = PaintResources::get();
             unsafe {
-                let brush = CreateSolidBrush(COLORREF(0x0050d070));
-                FrameRect(dc, &frame, brush);
-                let _ = DeleteObject(brush.into());
+                FrameRect(dc, &frame, res.held_brush);
             }
         }
         rect.left += icons::SIZE + 4;
@@ -2045,24 +2182,15 @@ fn badge_label(stats: tiers::CardStats) -> String {
 }
 
 unsafe fn rounded_plate(dc: HDC, rect: &RECT, accent: COLORREF, border_width: i32) {
+    let res = PaintResources::get();
     unsafe {
         let pen = CreatePen(PS_SOLID, border_width, accent);
-        let brush = CreateSolidBrush(COLORREF(0x00221b13));
         let old_pen = SelectObject(dc, pen.into());
-        let old_brush = SelectObject(dc, brush.into());
+        let old_brush = SelectObject(dc, res.plate_brush.into());
         let _ = RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 22, 22);
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
-        let _ = DeleteObject(brush.into());
         let _ = DeleteObject(pen.into());
-    }
-}
-
-unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(color);
-        FillRect(dc, rect, brush);
-        let _ = DeleteObject(brush.into());
     }
 }
 

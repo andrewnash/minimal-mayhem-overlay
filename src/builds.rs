@@ -67,10 +67,12 @@ pub struct Loadout {
 }
 
 impl Loadout {
-    /// True when `other` would produce the same build advice (items and enemies only), so a
-    /// ticking clock or gold total doesn't force the plan to be recomputed.
+    /// True when `other` would produce the same build advice (items, enemies, and escAPADe AP-zero
+    /// state), so a ticking clock or gold total doesn't force the plan to be recomputed.
     pub fn same_build_inputs(&self, other: &Self) -> bool {
-        self.items == other.items && self.enemies == other.enemies
+        self.items == other.items
+            && self.enemies == other.enemies
+            && (self.ability_power < 1.0) == (other.ability_power < 1.0)
     }
 
     /// True while the player is likely to be shopping: dead, or still in the opening shop phase.

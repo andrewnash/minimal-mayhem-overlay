@@ -68,14 +68,19 @@ so other apps keep them the rest of the time.
 
 Nothing polls while you are not in a game. A Windows foreground-window event hook
 tells the app when League gains or loses focus, and every shortcut is a
-`RegisterHotKey` hotkey, so the UI thread sleeps in `GetMessage` and the single
-background worker sleeps on a condition variable: **0% CPU** and no wakeups
+`RegisterHotKey` hotkey, so the UI thread sleeps in `GetMessage` and the scanner
+and live-client threads sleep on a condition variable: **0% CPU** and no wakeups
 outside the League window. When League loses focus the badges and build panel hide
-immediately. While League is focused the worker captures one thin strip every
-200 ms, skips OCR unless the card pixels changed, and reads the Live Client Data
-API every 3 seconds. Clean offers and rerolls write nothing to disk; only
-misread cards (or a manual **Ctrl+Shift+D**) save compact diagnostic bundles
-under `%LOCALAPPDATA%\MinimalMayhemOverlay\diag` (capped to the latest 30).
+immediately. While League is focused, the scanner uses GPU-backed **DXGI Desktop
+Duplication** (with automatic GDI fallback) to watch the title strip every 50 ms
+(33 ms while an offer is open), skips unchanged frames with zero copy, matches
+previously seen augments in microseconds via a persistent title-hash cache
+(`title-cache.tsv`), and runs downscaled single-round parallel OCR only for new
+cards. A separate live-client thread polls League's loopback API every 500 ms
+while you can shop (3 seconds during combat) and skips repaints whenever your
+build-relevant state hasn't changed. Clean offers and rerolls write nothing to
+disk; only misread cards (or a manual **Ctrl+Shift+D**) save compact diagnostic
+bundles under `%LOCALAPPDATA%\MinimalMayhemOverlay\diag` (capped to the latest 30).
 
 The overlay detects your champion from League's local Live Client Data API. To override detection,
 launch with `--champion Lucian` using the Riot champion key (for example,

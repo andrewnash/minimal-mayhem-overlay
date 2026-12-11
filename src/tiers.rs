@@ -76,6 +76,9 @@ struct Augment {
 
 pub struct Tiers {
     entries: Vec<(String, CardStats)>,
+    exact: HashMap<String, CardStats>,
+    by_id: HashMap<String, CardStats>,
+    ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -275,42 +278,75 @@ impl Dataset {
     }
 
     pub fn tiers(&self) -> Tiers {
-        let entries = self
-            .augments
-            .iter()
-            .enumerate()
-            .map(|(augment_index, augment)| {
-                let peers = self
-                    .augments
-                    .iter()
-                    .filter(|peer| peer.rarity == augment.rarity);
-                let count = peers.clone().count();
-                let rank = peers
-                    .filter(|peer| peer.pick_rate > augment.pick_rate)
-                    .count();
-                let tier = ['S', 'A', 'B', 'C', 'D'][rank * 5 / count];
-                let stats = CardStats {
-                    tier,
-                    pick_rate: augment.pick_rate,
-                    rarity_rank: rank + 1,
-                    rarity_count: count,
-                    pick_change: augment.pick_change,
-                    rank_change: augment.rank_change,
-                    new_in_data: augment.new_in_data,
-                    augment_index,
-                };
-                (normalize(&augment.name), stats)
-            })
-            .collect();
-        Tiers { entries }
+        let mut entries = Vec::with_capacity(self.augments.len());
+        let mut exact_counts: HashMap<String, usize> = HashMap::with_capacity(self.augments.len());
+        let mut by_id = HashMap::with_capacity(self.augments.len());
+        let mut ids = Vec::with_capacity(self.augments.len());
+        for (augment_index, augment) in self.augments.iter().enumerate() {
+            let peers = self
+                .augments
+                .iter()
+                .filter(|peer| peer.rarity == augment.rarity);
+            let count = peers.clone().count();
+            let rank = peers
+                .filter(|peer| peer.pick_rate > augment.pick_rate)
+                .count();
+            let tier = ['S', 'A', 'B', 'C', 'D'][rank * 5 / count];
+            let stats = CardStats {
+                tier,
+                pick_rate: augment.pick_rate,
+                rarity_rank: rank + 1,
+                rarity_count: count,
+                pick_change: augment.pick_change,
+                rank_change: augment.rank_change,
+                new_in_data: augment.new_in_data,
+                augment_index,
+            };
+            let normalized = normalize(&augment.name);
+            *exact_counts.entry(normalized.clone()).or_insert(0) += 1;
+            if !augment.id.is_empty() {
+                by_id.insert(augment.id.clone(), stats);
+            }
+            ids.push(augment.id.clone());
+            entries.push((normalized, stats));
+        }
+        let mut exact = HashMap::with_capacity(entries.len());
+        for (name, stats) in &entries {
+            if exact_counts.get(name) == Some(&1) {
+                exact.insert(name.clone(), *stats);
+            }
+        }
+        Tiers {
+            entries,
+            exact,
+            by_id,
+            ids,
+        }
     }
 }
 
 impl Tiers {
+    /// Looks up card stats by stable augment ID (used by the title-hash cache).
+    pub fn by_id(&self, id: &str) -> Option<CardStats> {
+        self.by_id.get(id).copied()
+    }
+
+    /// Stable augment ID for a recognized card, if present in the dataset.
+    pub fn id_of(&self, card: CardStats) -> Option<&str> {
+        self.ids
+            .get(card.augment_index)
+            .filter(|id| !id.is_empty())
+            .map(String::as_str)
+    }
+
     pub fn recognize(&self, text: &str) -> Option<(CardStats, f64)> {
         let name = normalize(text);
         if name.is_empty() {
             return None;
+        }
+        // O(1) exact match fast path for unambiguous normalized titles.
+        if let Some(&stats) = self.exact.get(&name) {
+            return Some((stats, 1.0));
         }
         let mut best = None;
         let mut runner_up: f64 = 0.0;
