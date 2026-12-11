@@ -32,10 +32,13 @@ const CALLBACK: u32 = WM_APP + 1;
 const ALREADY_RUNNING: u32 = WM_APP + 2;
 /// Posted to the thread that created the tray when "Refresh patch data" is chosen.
 pub const REFRESH_DATA: u32 = WM_APP + 3;
+/// Posted to the UI thread when "Save diagnostic snapshot" is chosen.
+pub const SAVE_DIAG: u32 = WM_APP + 6;
 const MENU_STARTUP: usize = 1;
 const MENU_LOGS: usize = 2;
 const MENU_QUIT: usize = 3;
 const MENU_REFRESH: usize = 4;
+const MENU_DIAG: usize = 5;
 static ICON: &[u8] = include_bytes!("../assets/icon.ico");
 
 thread_local! {
@@ -55,8 +58,9 @@ pub fn use_parent_console() {
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
-/// Without redirected output (a normal double-click or login launch), write stdout and stderr
-/// to `overlay.log`, replaced on each launch.
+/// Without redirected output (a normal double-click or login launch), rotate the previous log to
+/// `overlay.prev.log` (so reboots never erase the last session) and write stdout/stderr to a fresh
+/// `overlay.log`.
 pub fn redirect_logs() {
     let redirected = unsafe { GetStdHandle(STD_ERROR_HANDLE) }
         .is_ok_and(|handle| !handle.is_invalid() && !handle.0.is_null());
@@ -64,7 +68,13 @@ pub fn redirect_logs() {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
-    let Ok(file) = std::fs::File::create(dir.join("overlay.log")) else {
+    let current = dir.join("overlay.log");
+    let prev = dir.join("overlay.prev.log");
+    if current.metadata().is_ok_and(|meta| meta.len() > 0) {
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(&current, &prev);
+    }
+    let Ok(file) = std::fs::File::create(&current) else {
         return;
     };
     let handle = HANDLE(file.into_raw_handle());
@@ -72,6 +82,35 @@ pub fn redirect_logs() {
         let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
         let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
     }
+}
+
+/// Writes any unexpected panic to `%LOCALAPPDATA%\MinimalMayhemOverlay\crash.log` so GUI-subsystem
+/// crashes never vanish silently.
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = data_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let line = format!("[{stamp}] panic on thread '{thread}': {info}\n");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("crash.log"))
+            {
+                use std::io::Write;
+                let _ = file.write_all(line.as_bytes());
+            }
+            eprint!("{line}");
+        }
+        previous(info);
+    }));
 }
 
 /// True when another copy is already running; that copy is asked to show a notice.
@@ -282,6 +321,7 @@ unsafe fn show_menu(hwnd: HWND) {
             w!("Start with Windows"),
         );
         let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, w!("Refresh patch data"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_DIAG, w!("Save diagnostic snapshot"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_LOGS, w!("Open log folder"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
@@ -305,6 +345,9 @@ unsafe fn show_menu(hwnd: HWND) {
             MENU_STARTUP => set_startup(!startup),
             MENU_REFRESH => {
                 let _ = PostThreadMessageW(UI_THREAD.get(), REFRESH_DATA, WPARAM(0), LPARAM(0));
+            }
+            MENU_DIAG => {
+                let _ = PostThreadMessageW(UI_THREAD.get(), SAVE_DIAG, WPARAM(0), LPARAM(0));
             }
             MENU_LOGS => {
                 if let Some(dir) = data_dir() {

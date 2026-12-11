@@ -44,9 +44,10 @@ build tools. The app uses Windows' English OCR capability.
 
 The app has no window. It sits in the notification area (you may need to
 pin it from the **^** overflow). Right-click its icon to toggle **Start with
-Windows**, **Refresh patch data**, open the log folder, or quit. Launching it
-again while it runs just shows a notice. Output goes to
-`%LOCALAPPDATA%\MinimalMayhemOverlay\overlay.log`.
+Windows**, **Refresh patch data**, **Save diagnostic snapshot**, open the log
+folder, or quit. Launching it again while it runs just shows a notice. Output
+goes to `%LOCALAPPDATA%\MinimalMayhemOverlay\overlay.log` (the previous session
+is kept in `overlay.prev.log`, and any panic is written to `crash.log`).
 
 ### Shortcuts
 
@@ -60,6 +61,7 @@ so other apps keep them the rest of the time.
 | **Alt+F8** | Switch the build panel between compact and expanded, and reread your items |
 | **Ctrl+Alt+F8** | Cycle the build lane: Auto → AD → AP → Tank |
 | **Ctrl+F8** | Show or hide the build panel and the augment item chips |
+| **Ctrl+Shift+D** | Save a diagnostic bundle (`state.json` + compressed screenshot) under `%LOCALAPPDATA%\MinimalMayhemOverlay\diag` |
 | **Ctrl+Shift+F8** | Quit |
 
 ### Performance
@@ -72,7 +74,8 @@ outside the League window. When League loses focus the badges and build panel hi
 immediately. While League is focused the worker captures one thin strip every
 200 ms, skips OCR unless the card pixels changed, and reads the Live Client Data
 API every 3 seconds. Clean offers and rerolls write nothing to disk; only
-misread cards are saved as samples.
+misread cards (or a manual **Ctrl+Shift+D**) save compact diagnostic bundles
+under `%LOCALAPPDATA%\MinimalMayhemOverlay\diag` (capped to the latest 30).
 
 The overlay detects your champion from League's local Live Client Data API. To override detection,
 launch with `--champion Lucian` using the Riot champion key (for example,
@@ -109,6 +112,12 @@ champion's item build from ARAM Mayhem statistics, and it follows what you buy:
 
 - **Vs Healing / Vs Shields / Vs Tanks.** One extra callout when the enemy team
   stacks healing, shields or tanks, with the items that answer it.
+- **Build-warping augments.** When you pick an augment that changes what items
+  you can build (such as **escAPADe**, **ADAPt**, or **Jeweled Gauntlet** —
+  detected from the card you clicked or inferred from live champion stats), the
+  build panel surfaces its synergy items (e.g. Hextech Gunblade, Zhonya's
+  Hourglass, and Banshee's Veil for escAPADe) in **Next** / **Options** and
+  adds a dedicated row for them.
 
 The panel rereads your items and the enemy team's items from League's loopback
 endpoint every 3 seconds while League is focused. It is the full panel while you can

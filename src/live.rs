@@ -158,6 +158,8 @@ fn snapshot_from_response<'a>(data: &'a Dataset, response: &[u8]) -> Option<(&'a
             is_dead: player.is_dead,
             game_time: game.game_data.game_time,
             current_gold: active.current_gold,
+            ability_power: active.champion_stats.ability_power,
+            attack_damage: active.champion_stats.attack_damage,
         },
     ))
 }
@@ -210,6 +212,17 @@ struct Player {
     is_dead: bool,
     #[serde(default)]
     current_gold: f64,
+    #[serde(default)]
+    champion_stats: ChampionStats,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ChampionStats {
+    #[serde(default)]
+    ability_power: f64,
+    #[serde(default)]
+    attack_damage: f64,
 }
 
 #[derive(Deserialize)]

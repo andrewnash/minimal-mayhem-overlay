@@ -207,33 +207,58 @@ impl Dataset {
         &self,
         card: CardStats,
     ) -> Option<(&'static str, &'static [&'static str])> {
-        let id = &self.augments.get(card.augment_index)?.id;
+        let id = self.augment_id(card)?;
+        Self::augment_hint_by_id(id)
+    }
+
+    pub fn augment_hint_by_id(id: &str) -> Option<(&'static str, &'static [&'static str])> {
         // Quest augments carry a `quest_` prefix in the dataset.
         Some(match id.strip_prefix("quest_").unwrap_or(id) {
-            "jeweled_gauntlet" => ("Crit spells", &["Infinity Edge", "Shadowflame"][..]),
+            "jeweled_gauntlet" => (
+                "Spell crit",
+                &["Infinity Edge", "Shadowflame", "Rite of Ruin"][..],
+            ),
             "draw_your_sword" => (
-                "Melee stats",
+                "Melee ADC",
                 &["Death's Dance", "Blade of The Ruined King"][..],
             ),
-            "tank_engine" => ("Stack HP", &["Heartsteel", "Warmog's Armor"][..]),
+            "tank_engine" => (
+                "Stack HP",
+                &["Heartsteel", "Warmog's Armor", "Overlord's Bloodmail"][..],
+            ),
             "steel_your_heart" => ("Quest", &["Heartsteel"][..]),
             "wooglets_witchcap" => ("Quest", &["Rabadon's Deathcap", "Zhonya's Hourglass"][..]),
             "urfs_champion" => ("Takedowns", &["The Collector", "Axiom Arc"][..]),
-            "adapt" => ("AD → AP", &["Rabadon's Deathcap", "Shadowflame"][..]),
-            "escapade" => ("AP → AD", &["Infinity Edge", "Death's Dance"][..]),
+            "adapt" => (
+                "AD→AP",
+                &["Hextech Gunblade", "Death's Dance", "Maw of Malmortius"][..],
+            ),
+            "escapade" => (
+                "AP→AD",
+                &["Hextech Gunblade", "Zhonya's Hourglass", "Banshee's Veil"][..],
+            ),
             "apex_inventor" => (
                 "Item haste",
                 &["Heartsteel", "Unending Despair", "Eclipse"][..],
             ),
             "dual_wield" => (
                 "On-hit AS",
-                &["Blade of The Ruined King", "Guinsoo's Rageblade"][..],
+                &[
+                    "Blade of The Ruined King",
+                    "Guinsoo's Rageblade",
+                    "Kraken Slayer",
+                ][..],
             ),
             _ => return None,
         })
     }
 
-    #[cfg(test)]
+    pub fn augment_id(&self, card: CardStats) -> Option<&str> {
+        self.augments
+            .get(card.augment_index)
+            .map(|augment| augment.id.as_str())
+    }
+
     pub fn augment_name(&self, card: CardStats) -> &str {
         &self.augments[card.augment_index].name
     }
@@ -490,7 +515,24 @@ mod tests {
         let hint = |title: &str| data.augment_item_hint(tiers.recognize(title).unwrap().0);
         assert_eq!(
             hint("Jeweled Gauntlet"),
-            Some(("Crit spells", &["Infinity Edge", "Shadowflame"][..]))
+            Some((
+                "Spell crit",
+                &["Infinity Edge", "Shadowflame", "Rite of Ruin"][..]
+            ))
+        );
+        assert_eq!(
+            hint("escAPADe"),
+            Some((
+                "AP→AD",
+                &["Hextech Gunblade", "Zhonya's Hourglass", "Banshee's Veil"][..]
+            ))
+        );
+        assert_eq!(
+            hint("ADAPt"),
+            Some((
+                "AD→AP",
+                &["Hextech Gunblade", "Death's Dance", "Maw of Malmortius"][..]
+            ))
         );
         assert_eq!(
             hint("Steel Your Heart"),

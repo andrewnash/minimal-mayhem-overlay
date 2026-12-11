@@ -62,6 +62,8 @@ pub struct Loadout {
     /// Seconds since the game started.
     pub game_time: f64,
     pub current_gold: f64,
+    pub ability_power: f64,
+    pub attack_damage: f64,
 }
 
 impl Loadout {
@@ -125,6 +127,8 @@ pub struct Plan<'a> {
     pub boots: Option<&'a str>,
     /// One situational callout against the enemy team's healing, shields, or tanks.
     pub situational: Option<Situational<'a>>,
+    /// Build-warping augment synergy tip when a relevant augment was picked (e.g. escAPADe, ADAPt).
+    pub augment_tip: Option<Situational<'a>>,
     /// How many finished legendaries the suggestions took into account.
     pub owned: usize,
     pub full_build: bool,
@@ -842,6 +846,27 @@ impl Builds {
         loadout: &Loadout,
         override_lane: LaneOverride,
     ) -> Option<Plan<'_>> {
+        self.plan_with_augments(champion, loadout, override_lane, &[])
+    }
+
+    /// True when the player holds a finished AP item yet has ~0 AP — strong signal for `escAPADe`.
+    pub fn infers_escapade(&self, loadout: &Loadout) -> bool {
+        loadout.attack_damage > 0.0
+            && loadout.ability_power < 1.0
+            && loadout
+                .items
+                .iter()
+                .any(|&raw| self.has_tag(item_key(raw), "SpellDamage"))
+    }
+
+    /// Plan the next purchases, adapting to forced lane and any picked build-warping augments.
+    pub fn plan_with_augments(
+        &self,
+        champion: &str,
+        loadout: &Loadout,
+        override_lane: LaneOverride,
+        picked_augments: &[String],
+    ) -> Option<Plan<'_>> {
         let entry = self.champions.get(champion)?;
         let owned: Vec<u32> = loadout
             .items
@@ -1112,6 +1137,61 @@ impl Builds {
             (edge, score)
         };
 
+        let has_escapade =
+            picked_augments.iter().any(|id| id == "escapade") || self.infers_escapade(loadout);
+        let has_adapt = picked_augments.iter().any(|id| id == "adapt");
+        let augment_tip = picked_augments
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .chain(has_escapade.then_some("escapade"))
+            .find_map(|id| {
+                let (label, items) = crate::tiers::Dataset::augment_hint_by_id(id)?;
+                let remaining: Vec<&str> = items
+                    .iter()
+                    .copied()
+                    .filter(|&name| self.id_of(name).is_none_or(|item_id| !has(item_id)))
+                    .collect();
+                if remaining.is_empty() {
+                    return None;
+                }
+                let heading = match id.strip_prefix("quest_").unwrap_or(id) {
+                    "escapade" => "escAPADe (AP→AD)",
+                    "adapt" => "ADAPt (AD→AP)",
+                    "jeweled_gauntlet" => "Jeweled (Crit)",
+                    "draw_your_sword" => "Draw Sword",
+                    "tank_engine" => "Tank Engine",
+                    "dual_wield" => "Dual Wield",
+                    "apex_inventor" => "Apex Inventor",
+                    "steel_your_heart" => "Quest: Heartsteel",
+                    "wooglets_witchcap" => "Quest: Wooglet's",
+                    "urfs_champion" => "Quest: Urf's",
+                    _ => label,
+                };
+                Some(Situational {
+                    label: heading,
+                    items: remaining,
+                })
+            });
+
+        // Allow escAPADe AD builds to keep Zhonya's/Banshee's/Gunblade/Rite of Ruin, and ADAPt
+        // AP builds to keep Death's Dance/Maw/Gunblade when they appear in the champion's pool.
+        let augment_allows = |id: u32| -> bool {
+            let Some(name) = self.name(id) else {
+                return false;
+            };
+            (has_escapade
+                && matches!(
+                    name,
+                    "Hextech Gunblade" | "Zhonya's Hourglass" | "Banshee's Veil" | "Rite of Ruin"
+                ))
+                || (has_adapt
+                    && matches!(
+                        name,
+                        "Hextech Gunblade" | "Death's Dance" | "Maw of Malmortius"
+                    ))
+        };
+
         let mut ranked: Vec<(u32, f64, f64)> = entry
             .items
             .iter()
@@ -1120,7 +1200,7 @@ impl Builds {
                     && !self.is_boots(id)
                     && !has(id)
                     && !blocked(id)
-                    && self.lane_allows(lane, id)
+                    && (self.lane_allows(lane, id) || augment_allows(id))
             })
             .map(|&(id, games, win)| {
                 let (edge, score) = score_item(id, games, win);
@@ -1319,6 +1399,7 @@ impl Builds {
             defense: defense.filter(|defense| !defense.items.is_empty()),
             boots,
             situational,
+            augment_tip,
             owned: legendaries.len(),
             full_build,
         })
@@ -1954,6 +2035,36 @@ mod tests {
                 .situational
                 .is_none()
         );
+    }
+
+    #[test]
+    fn escapade_surfaces_ap_to_ad_synergy_items_and_stat_inference() {
+        let builds = Builds::load();
+        let trist = Loadout {
+            items: ids(&builds, &["Yun Tal Wildarrows", "Infinity Edge"]),
+            ..Default::default()
+        };
+        let picked = vec!["escapade".to_string()];
+        let plan = builds
+            .plan_with_augments("tristana", &trist, LaneOverride::Auto, &picked)
+            .unwrap();
+        let tip = plan.augment_tip.expect("escAPADe should show build tip");
+        assert!(tip.label.contains("escAPADe"));
+        assert!(tip.items.contains(&"Hextech Gunblade"));
+        assert!(tip.items.contains(&"Zhonya's Hourglass"));
+
+        // Stat cross-check: holding Zhonya's with 0 AP infers escAPADe automatically.
+        let inferred = Loadout {
+            items: ids(&builds, &["Yun Tal Wildarrows", "Zhonya's Hourglass"]),
+            ability_power: 0.0,
+            attack_damage: 250.0,
+            ..Default::default()
+        };
+        assert!(builds.infers_escapade(&inferred));
+        let auto_plan = builds.plan("tristana", &inferred).unwrap();
+        let auto_tip = auto_plan.augment_tip.expect("inferred escAPADe tip");
+        assert!(!auto_tip.items.contains(&"Zhonya's Hourglass"));
+        assert!(auto_tip.items.contains(&"Hextech Gunblade"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod builds;
+mod diag;
 mod icons;
 mod live;
 mod scan;
@@ -34,7 +35,7 @@ use windows::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Input::KeyboardAndMouse::{
                 HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-                UnregisterHotKey, VIRTUAL_KEY, VK_F8, VK_M,
+                UnregisterHotKey, VIRTUAL_KEY, VK_D, VK_F8, VK_M,
             },
             WindowsAndMessaging::*,
         },
@@ -49,6 +50,9 @@ const TOGGLE_BUILDS: i32 = 4;
 const TOGGLE_COMPACT: i32 = 5;
 const CYCLE_LANE: i32 = 6;
 const SCAN_ALT: i32 = 7;
+const SAVE_DIAG_HOTKEY: i32 = 8;
+/// Minimum time between automatic diagnostic bundles.
+const AUTO_DIAG_GAP: Duration = Duration::from_secs(60);
 /// Posted to the UI thread by the foreground-window hook.
 const WM_FOCUS_CHANGED: u32 = WM_APP + 4;
 /// Posted to the UI thread whenever the worker queues an event.
@@ -177,8 +181,16 @@ enum WorkerEvent {
         cards: Vec<Option<tiers::CardStats>>,
         manual: bool,
         details: bool,
+        any_miss: bool,
     },
-    OfferClosed,
+    OfferClosed {
+        /// Screen cursor position when the offer closed, to infer which card was clicked.
+        cursor: Option<(i32, i32)>,
+    },
+    GateNoMatch {
+        strip_pixels: Vec<u8>,
+        strip_rect: RECT,
+    },
     LiveUpdated {
         champion: String,
         loadout: builds::Loadout,
@@ -372,6 +384,7 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                                 cards,
                                 manual: true,
                                 details: kind == ManualScan::Details,
+                                any_miss: false,
                             });
                         }
                         Err(error) => log_once(
@@ -382,7 +395,21 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                 } else {
                     match scanner.poll_offer(&job.tiers, area) {
                         Ok(scan::OfferEvent::Unchanged) => {}
-                        Ok(scan::OfferEvent::Closed) => shared.post(WorkerEvent::OfferClosed),
+                        Ok(scan::OfferEvent::Closed) => {
+                            let mut pt = POINT::default();
+                            let cursor =
+                                unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y));
+                            shared.post(WorkerEvent::OfferClosed { cursor });
+                        }
+                        Ok(scan::OfferEvent::GateNoMatch {
+                            strip_pixels,
+                            strip_rect,
+                        }) => {
+                            shared.post(WorkerEvent::GateNoMatch {
+                                strip_pixels,
+                                strip_rect,
+                            });
+                        }
                         Ok(scan::OfferEvent::Updated {
                             count,
                             cards,
@@ -402,6 +429,7 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                                 cards,
                                 manual: false,
                                 details: false,
+                                any_miss,
                             });
                         }
                         Err(error) => log_once(
@@ -460,6 +488,7 @@ fn main() {
             return;
         }
         tray::redirect_logs();
+        tray::install_panic_hook();
     }
     if let Err(error) = run(check_ocr) {
         eprintln!("Minimal Mayhem Overlay stopped: {error}");
@@ -535,7 +564,7 @@ fn run(check_ocr: bool) -> Result<()> {
             );
         }
         println!(
-            "Minimal Mayhem Overlay | patch {} | augment offers detected automatically | F8 or Ctrl+Shift+M rescan | Shift+F8 details | Alt+F8 compact/expanded build | Ctrl+Alt+F8 build lane | Ctrl+F8 toggle builds | Ctrl+Shift+F8 quit",
+            "Minimal Mayhem Overlay | patch {} | augment offers detected automatically | F8 or Ctrl+Shift+M rescan | Shift+F8 details | Alt+F8 compact/expanded build | Ctrl+Alt+F8 build lane | Ctrl+F8 toggle builds | Ctrl+Shift+D save diag | Ctrl+Shift+F8 quit",
             data.patch
         );
 
@@ -568,6 +597,8 @@ fn run(check_ocr: bool) -> Result<()> {
             last_game: None,
             loadout: builds::Loadout::default(),
             lane: builds::LaneOverride::Auto,
+            picked_augments: Vec::new(),
+            last_auto_diag: None,
             compact_override: None,
             build_shown: false,
             build_rect: None,
@@ -601,6 +632,7 @@ fn run(check_ocr: bool) -> Result<()> {
                 WM_FOCUS_CHANGED => app.sync_focus(),
                 WM_WORKER_EVENT => app.drain_events(),
                 tray::REFRESH_DATA => app.refresh_data(),
+                tray::SAVE_DIAG => app.save_diag("manual", None, None),
                 WM_TIMER if message.hwnd == overlay => app.notice_expired(),
                 _ => {
                     DispatchMessageW(&message);
@@ -658,6 +690,9 @@ struct App {
     last_game: Option<HWND>,
     loadout: builds::Loadout,
     lane: builds::LaneOverride,
+    /// Build-warping augment IDs inferred from clicks or live stats during the current game.
+    picked_augments: Vec<String>,
+    last_auto_diag: Option<Instant>,
     /// `Some(true)` forces the one-line panel, `Some(false)` the full one; `None` picks by game state.
     compact_override: Option<bool>,
     build_shown: bool,
@@ -697,6 +732,7 @@ impl App {
             self.champion = self.champion_override.clone();
             self.loadout = builds::Loadout::default();
             self.lane = builds::LaneOverride::Auto;
+            self.picked_augments.clear();
             self.compact_override = None;
             self.rendered = None;
             self.last_offer = None;
@@ -724,7 +760,7 @@ impl App {
             return;
         }
         self.hotkeys_on = on;
-        let keys: [(i32, HOT_KEY_MODIFIERS, VIRTUAL_KEY); 7] = [
+        let keys: [(i32, HOT_KEY_MODIFIERS, VIRTUAL_KEY); 8] = [
             (SCAN, HOT_KEY_MODIFIERS(0), VK_F8),
             (
                 SCAN_ALT,
@@ -739,6 +775,11 @@ impl App {
                 VK_F8,
             ),
             (TOGGLE_BUILDS, MOD_CONTROL, VK_F8),
+            (
+                SAVE_DIAG_HOTKEY,
+                HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
+                VK_D,
+            ),
             (QUIT, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0), VK_F8),
         ];
         for (id, modifiers, key) in keys {
@@ -800,6 +841,9 @@ impl App {
                 println!("Build lane: {}", self.lane.label());
                 self.redraw_build();
             }
+            SAVE_DIAG_HOTKEY => {
+                self.save_diag("manual", None, None);
+            }
             _ => {}
         }
         false
@@ -831,6 +875,7 @@ impl App {
                 cards,
                 manual,
                 details,
+                any_miss,
             } => {
                 if generation != self.generation || self.game.is_none() {
                     return;
@@ -849,10 +894,40 @@ impl App {
                     details,
                 });
                 self.render_offer();
+                if any_miss
+                    && !manual
+                    && self
+                        .last_auto_diag
+                        .is_none_or(|at| at.elapsed() >= AUTO_DIAG_GAP)
+                {
+                    self.last_auto_diag = Some(Instant::now());
+                    self.save_diag(
+                        "offer-miss",
+                        None,
+                        Some("OCR missed one or more cards".into()),
+                    );
+                }
             }
-            WorkerEvent::OfferClosed => {
+            WorkerEvent::OfferClosed { cursor } => {
+                self.record_picked_augment(cursor);
                 self.hide_offer();
                 self.last_offer = None;
+            }
+            WorkerEvent::GateNoMatch {
+                strip_pixels,
+                strip_rect,
+            } => {
+                if self
+                    .last_auto_diag
+                    .is_none_or(|at| at.elapsed() >= AUTO_DIAG_GAP)
+                {
+                    self.last_auto_diag = Some(Instant::now());
+                    self.save_diag(
+                        "gate-no-match",
+                        Some((strip_pixels, strip_rect)),
+                        Some("Pixel gate passed 6 times without recognizing an offer".into()),
+                    );
+                }
             }
             WorkerEvent::LiveUpdated { champion, loadout } => self.live_updated(champion, loadout),
             WorkerEvent::DataReloaded(result) => self.data_reloaded(result),
@@ -1018,6 +1093,127 @@ impl App {
         self.hide_offer();
     }
 
+    /// Infers which augment the player clicked from the cursor position when an offer closes,
+    /// keeping build-warping augments so the build panel can adapt for the rest of the match.
+    fn record_picked_augment(&mut self, cursor: Option<(i32, i32)>) {
+        let (Some((x, y)), Some(game), Some(offer)) = (cursor, self.game, &self.last_offer) else {
+            return;
+        };
+        let Ok(area) = (unsafe { game_area(game) }) else {
+            return;
+        };
+        let Some(slot) = scan::card_slot_at(area, offer.count, x, y) else {
+            return;
+        };
+        let Some(card) = offer.cards.get(slot).copied().flatten() else {
+            return;
+        };
+        let Some(id) = self.data.augment_id(card) else {
+            return;
+        };
+        if tiers::Dataset::augment_hint_by_id(id).is_some()
+            && !self.picked_augments.iter().any(|existing| existing == id)
+        {
+            println!(
+                "Picked build-warping augment: {} ({id})",
+                self.data.augment_name(card)
+            );
+            self.picked_augments.push(id.to_string());
+            self.redraw_build();
+        }
+    }
+
+    /// Saves a compressed diagnostic bundle (state.json + screen.jpg/strip.jpg) off the UI thread.
+    fn save_diag(&self, reason: &str, strip: Option<(Vec<u8>, RECT)>, note: Option<String>) {
+        let game = self.game.or_else(foreground_game);
+        let area = game.and_then(|hwnd| unsafe { game_area(hwnd) }.ok());
+        let last_offer: Vec<String> = self
+            .last_offer
+            .as_ref()
+            .map(|offer| {
+                offer
+                    .cards
+                    .iter()
+                    .map(|card| {
+                        card.map_or_else(
+                            || "?".to_string(),
+                            |c| self.data.augment_name(c).to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let build_lines: Vec<String> = BUILD_ROWS.with_borrow(|rows| {
+            rows.iter()
+                .map(|row| String::from_utf16_lossy(&row.text))
+                .collect()
+        });
+        let ctx = diag::DiagContext {
+            reason: reason.to_string(),
+            timestamp_ms: diag::now_ms(),
+            patch: self.data.patch.clone(),
+            source_patch: self.builds.source_patch.clone(),
+            game_rect: area.map(|r| [r.left, r.top, r.right, r.bottom]),
+            resolution: area.map(|r| [r.right - r.left, r.bottom - r.top]),
+            champion: self.champion.clone(),
+            lane_override: self.lane.label().to_string(),
+            compact: self.compact(),
+            picked_augments: self.picked_augments.clone(),
+            my_items: self.loadout.items.clone(),
+            enemies: self
+                .loadout
+                .enemies
+                .iter()
+                .map(|e| (e.champion.clone(), e.items.clone()))
+                .collect(),
+            is_dead: self.loadout.is_dead,
+            game_time: self.loadout.game_time,
+            current_gold: self.loadout.current_gold,
+            ability_power: self.loadout.ability_power,
+            attack_damage: self.loadout.attack_damage,
+            last_offer,
+            build_rows: build_lines,
+            note,
+        };
+        let capture_screen = reason == "manual" || reason == "gate-no-match";
+        let notify_done = reason == "manual" && self.game.is_none();
+        let _ = std::thread::Builder::new()
+            .name("overlay-diag".into())
+            .spawn(move || {
+                unsafe {
+                    let _ = RoInitialize(RO_INIT_MULTITHREADED);
+                }
+                let screen = if capture_screen {
+                    area.and_then(diag::capture_rect_bgra)
+                } else {
+                    None
+                };
+                let strip_ref = strip.as_ref().map(|(pixels, rect)| {
+                    (
+                        pixels.as_slice(),
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                    )
+                });
+                let screen_ref = screen
+                    .as_ref()
+                    .map(|(pixels, w, h)| (pixels.as_slice(), *w, *h));
+                match diag::save_bundle(&ctx, screen_ref, strip_ref) {
+                    Ok(path) => {
+                        println!(
+                            "Saved diagnostic snapshot ({}): {}",
+                            ctx.reason,
+                            path.display()
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("Could not save diagnostic snapshot: {error}");
+                    }
+                }
+                let _ = notify_done;
+            });
+    }
+
     fn redraw_build(&mut self) {
         let Some(game) = self.game else {
             return;
@@ -1037,6 +1233,7 @@ impl App {
             &self.loadout,
             self.lane,
             compact,
+            &self.picked_augments,
         );
         self.rendered = Some(RenderedBuild {
             lane: self.lane,
@@ -1240,9 +1437,10 @@ fn build_rows(
     loadout: &builds::Loadout,
     lane: builds::LaneOverride,
     compact: bool,
+    picked_augments: &[String],
 ) -> Option<Vec<BuildLine>> {
     let champion = data.champions.get(id)?;
-    let plan = builds.plan_with_lane(id, loadout, lane)?;
+    let plan = builds.plan_with_augments(id, loadout, lane, picked_augments)?;
     let lane_tag = if lane == builds::LaneOverride::Auto {
         String::new()
     } else {
@@ -1336,6 +1534,12 @@ fn build_rows(
             &situational.items,
         ));
     }
+    if let Some(tip) = &plan.augment_tip {
+        rows.push(BuildLine::new(
+            format!("{}: {}", tip.label, tip.items.join(" / ")),
+            &tip.items,
+        ));
+    }
     if let Some(boots) = plan.boots {
         rows.push(BuildLine::new(format!("Boots: {boots}"), &[boots]));
     }
@@ -1369,6 +1573,8 @@ fn short_tag(plan: &builds::Plan) -> String {
         )
     } else if let Some(situational) = &plan.situational {
         situational.label.to_string()
+    } else if let Some(tip) = &plan.augment_tip {
+        tip.label.to_string()
     } else {
         plan.summary.clone()
     }
@@ -1906,6 +2112,7 @@ mod tests {
             &loadout,
             builds::LaneOverride::Auto,
             true,
+            &[],
         )
         .unwrap();
         assert_eq!(compact.len(), 1);
@@ -1916,6 +2123,7 @@ mod tests {
             &loadout,
             builds::LaneOverride::Auto,
             false,
+            &[],
         )
         .unwrap();
         assert!(expanded.len() > 1);
@@ -1926,6 +2134,7 @@ mod tests {
             &loadout,
             builds::LaneOverride::Tank,
             true,
+            &[],
         )
         .unwrap();
         let text = String::from_utf16_lossy(&tagged[0].text);

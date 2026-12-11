@@ -33,6 +33,29 @@ pub fn card_centers(width: i32, height: i32, count: usize) -> Vec<i32> {
         .collect()
 }
 
+/// Which card slot (0..count) contains screen point `(x, y)` on a `count`-card offer, if any.
+/// Used when an offer closes to infer which augment the player clicked.
+pub fn card_slot_at(game: RECT, count: usize, x: i32, y: i32) -> Option<usize> {
+    let width = game.right - game.left;
+    let height = game.bottom - game.top;
+    if width <= 0 || height <= 0 || count == 0 {
+        return None;
+    }
+    let rel_x = x - game.left;
+    let rel_y = y - game.top;
+    // Card body spans ~16%–76% of the game window height (below the header, above reroll buttons).
+    if rel_y < height * 16 / 100 || rel_y > height * 76 / 100 {
+        return None;
+    }
+    let centers = card_centers(width, height, count);
+    let half = ((height * 30 / 100).min(width / 4)) / 2;
+    centers
+        .iter()
+        .enumerate()
+        .find(|(_, center)| (rel_x - **center).abs() <= half)
+        .map(|(index, _)| index)
+}
+
 /// Screen rectangle of one card's title crop. Stays inside one card so neighbouring titles
 /// never leak into the read.
 fn card_rect(game: RECT, count: usize, index: usize) -> RECT {
@@ -522,6 +545,13 @@ const IDLE_RECHECK_POLLS: u8 = 4;
 /// Consecutive unreadable polls before an open offer is considered closed.
 const CLOSE_AFTER_EMPTY: u8 = 2;
 
+/// Minimum recognized cards required before an automatic offer opens (prevents 1-card false
+/// positives from the Shop or Tab Scoreboard).
+const MIN_AUTO_CARDS: usize = 2;
+
+/// Consecutive pixel-gate passes with zero valid offer before flagging a possible missed layout.
+const GATE_MISS_THRESHOLD: u8 = 6;
+
 /// What a [`Scanner::poll_offer`] call found.
 pub enum OfferEvent {
     /// No OCR ran: no offer is open, or the open offer's card pixels haven't changed.
@@ -535,6 +565,11 @@ pub enum OfferEvent {
     },
     /// The open offer went away.
     Closed,
+    /// Pixel gate fired repeatedly without reading an offer — worth a rate-limited diag snapshot.
+    GateNoMatch {
+        strip_pixels: Vec<u8>,
+        strip_rect: RECT,
+    },
 }
 
 /// Stateful offer tracker for the polling loop: one `BitBlt` per poll, OCR only when needed.
@@ -548,6 +583,7 @@ pub struct Scanner {
     last_idle_hash: u64,
     empty_streak: u8,
     idle_skips: u8,
+    gate_miss_streak: u8,
 }
 
 impl Scanner {
@@ -562,6 +598,7 @@ impl Scanner {
             last_idle_hash: 0,
             empty_streak: 0,
             idle_skips: 0,
+            gate_miss_streak: 0,
         }
     }
 
@@ -574,6 +611,7 @@ impl Scanner {
         self.empty_streak = 0;
         self.idle_skips = 0;
         self.last_idle_hash = 0;
+        self.gate_miss_streak = 0;
     }
 
     pub fn poll_offer(&mut self, tiers: &Tiers, game: RECT) -> Result<OfferEvent> {
@@ -622,6 +660,7 @@ impl Scanner {
             None => {
                 if !has_card_title_contrast(strip.pixels, strip.rect, game) {
                     self.idle_skips = 0;
+                    self.gate_miss_streak = 0;
                     return Ok(OfferEvent::Unchanged);
                 }
                 let hash = strip_hash(strip.pixels, strip.rect);
@@ -631,18 +670,28 @@ impl Scanner {
                 }
                 self.last_idle_hash = hash;
                 self.idle_skips = 0;
-                let Some((count, probe)) = probe_layouts(&self.engines, tiers, &strip, game)?
+                let probe_hit = probe_layouts(&self.engines, tiers, &strip, game)?
                     .into_iter()
                     .find(|(_, stats, _)| stats.is_some())
-                    .map(|(count, stats, sample)| (count, (stats, sample)))
-                else {
-                    return Ok(OfferEvent::Unchanged);
-                };
-                let (cards, samples) =
-                    read_offer(&self.engines, tiers, &strip, game, count, probe)?;
-                let hashes = card_hashes(&strip, game, count);
-                self.open(hashes, count, cards, samples);
-                Ok(self.updated(count))
+                    .map(|(count, stats, sample)| (count, (stats, sample)));
+                if let Some((count, probe)) = probe_hit {
+                    let (cards, samples) =
+                        read_offer(&self.engines, tiers, &strip, game, count, probe)?;
+                    if cards.iter().flatten().count() >= MIN_AUTO_CARDS {
+                        let hashes = card_hashes(&strip, game, count);
+                        self.gate_miss_streak = 0;
+                        self.open(hashes, count, cards, samples);
+                        return Ok(self.updated(count));
+                    }
+                }
+                self.gate_miss_streak = self.gate_miss_streak.saturating_add(1);
+                if self.gate_miss_streak == GATE_MISS_THRESHOLD {
+                    return Ok(OfferEvent::GateNoMatch {
+                        strip_pixels: strip.pixels.to_vec(),
+                        strip_rect: strip.rect,
+                    });
+                }
+                Ok(OfferEvent::Unchanged)
             }
         }
     }
@@ -762,6 +811,18 @@ mod tests {
         // Live 3840x1440 offers: three cards at 1430/1920/2410, four at 1184/1674/2164/2654.
         assert_eq!(card_centers(3840, 1440, 3), [1431, 1920, 2409]);
         assert_eq!(card_centers(3840, 1440, 4), [1187, 1676, 2164, 2653]);
+        // Cursor hit-testing maps clicks on cards to slots and ignores clicks outside cards.
+        let game = RECT {
+            left: 640,
+            top: 0,
+            right: 640 + 3840,
+            bottom: 1440,
+        };
+        assert_eq!(card_slot_at(game, 3, 640 + 1431, 600), Some(0));
+        assert_eq!(card_slot_at(game, 3, 640 + 1920, 600), Some(1));
+        assert_eq!(card_slot_at(game, 3, 640 + 2409, 600), Some(2));
+        assert_eq!(card_slot_at(game, 3, 640 + 1920, 50), None);
+        assert_eq!(card_slot_at(game, 3, 640 + 50, 600), None);
     }
 
     #[test]
