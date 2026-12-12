@@ -16,10 +16,18 @@ use std::{
 };
 
 use crate::{
+    anvils::{self, AnvilCard},
     augment_icons,
     dxgi::{DxgiCapture, DxgiCapturer},
     tiers::{CardStats, Tiers},
 };
+
+/// A recognized offer card: either an ARAM Mayhem Augment or a Stat Anvil shard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CardChoice {
+    Augment(CardStats),
+    Anvil(AnvilCard),
+}
 
 /// Creates `count` independent `OcrEngine` instances so each card can run `RecognizeAsync`
 /// concurrently (a single `OcrEngine` rejects overlapping calls with `0x80004004`).
@@ -401,8 +409,8 @@ fn slot_has_title(strip: &[u8], strip_rect: RECT, slot: RECT) -> bool {
             bright += (value >= BRIGHT) as u32;
         }
     }
-    // Some text, a meaningful dark panel, and not a washed-out frame.
-    samples > 0 && bright >= 4 && bright * 2 <= samples && dark * 10 >= samples
+    // Some text, a solid dark card interior (>= 50% dark pixels), and not a washed-out frame.
+    samples > 0 && bright >= 4 && bright * 2 <= samples && dark * 2 >= samples
 }
 
 /// Fast pixel gate: is bright-on-dark title contrast present in at least two card slots of
@@ -543,7 +551,7 @@ pub fn any_miss(samples: &[Sample]) -> bool {
 }
 
 /// One card read for [`ocr_crops_parallel`]: the caller's tag and what OCR made of it.
-pub type CardRead = (usize, Option<CardStats>, Sample);
+pub type CardRead = (usize, Option<CardChoice>, Sample);
 
 /// Reads every `(tag, BGRA pixels, width, height)` crop. Each crop uses its own `OcrEngine`
 /// instance from `engines` so Windows OCR runs concurrently without `0x80004004` ("Another
@@ -591,20 +599,22 @@ pub fn ocr_crops_parallel(
             for line in result.Lines()? {
                 lines.push(line.Text()?.to_string_lossy());
             }
-            let matched = best_title_scored(tiers, &lines);
-            let (stats, score) = match matched {
-                Some((stats, score)) => (Some(stats), score),
-                None => (None, 0.0),
+            let (choice, score) = match best_title_scored(tiers, &lines) {
+                Some((stats, score)) => (Some(CardChoice::Augment(stats)), score),
+                None => match anvils::recognize_lines(&lines) {
+                    Some((anvil, score)) => (Some(CardChoice::Anvil(anvil)), score),
+                    None => (None, 0.0),
+                },
             };
             reads.push((
                 tag,
-                stats,
+                choice,
                 Sample {
                     pixels,
                     width,
                     height,
                     lines,
-                    matched: stats.is_some(),
+                    matched: choice.is_some(),
                     score,
                 },
             ));
@@ -755,7 +765,7 @@ fn ocr_cards_with_cache(
             {
                 reads.push((
                     index,
-                    Some(stats),
+                    Some(CardChoice::Augment(stats)),
                     Sample {
                         matched: true,
                         score: 1.0,
@@ -771,7 +781,7 @@ fn ocr_cards_with_cache(
             {
                 reads.push((
                     index,
-                    Some(stats),
+                    Some(CardChoice::Augment(stats)),
                     Sample {
                         matched: true,
                         score: hit.score as f64,
@@ -790,7 +800,7 @@ fn ocr_cards_with_cache(
     Ok(reads)
 }
 
-type Cards = (Vec<Option<CardStats>>, Vec<Sample>);
+type Cards = (Vec<Option<CardChoice>>, Vec<Sample>);
 
 /// Reads a whole `count`-card offer in a single parallel OCR batch (using `cache` when enabled).
 fn read_layout(
@@ -887,7 +897,7 @@ pub enum OfferEvent {
     /// A new offer opened, or one or more cards changed (only those were re-OCR'd).
     Updated {
         count: usize,
-        cards: Vec<Option<CardStats>>,
+        cards: Vec<Option<CardChoice>>,
         samples: Vec<Sample>,
         any_miss: bool,
     },
@@ -908,7 +918,7 @@ pub struct Scanner {
     cache: TitleCache,
     active_count: Option<usize>,
     card_hashes: Vec<u64>,
-    cards: Vec<Option<CardStats>>,
+    cards: Vec<Option<CardChoice>>,
     samples: Vec<Sample>,
     last_idle_hash: u64,
     empty_streak: u8,
@@ -960,14 +970,15 @@ impl Scanner {
         tiers: &Tiers,
         game: RECT,
         hashes: &[u64],
-        cards: &[Option<CardStats>],
+        cards: &[Option<CardChoice>],
         samples: &[Sample],
     ) {
         if cards.iter().flatten().count() < MIN_AUTO_CARDS {
             return;
         }
+        // Only cache Augment titles; Stat Anvils roll different numeric magnitudes per offer.
         for ((&hash, card), sample) in hashes.iter().zip(cards.iter()).zip(samples.iter()) {
-            if let Some(stats) = card
+            if let Some(CardChoice::Augment(stats)) = card
                 && sample.score >= CACHE_MIN_SCORE
                 && let Some(id) = tiers.id_of(*stats)
             {
@@ -1146,7 +1157,7 @@ impl Scanner {
         &mut self,
         hashes: Vec<u64>,
         count: usize,
-        cards: Vec<Option<CardStats>>,
+        cards: Vec<Option<CardChoice>>,
         samples: Vec<Sample>,
     ) {
         self.card_hashes = hashes;
@@ -1166,8 +1177,8 @@ impl Scanner {
     }
 }
 
-/// A full read: card count, per-card stats, per-card samples.
-pub type Scan = (usize, Vec<Option<CardStats>>, Vec<Sample>);
+/// A full read: card count, per-card choices (Augments or Stat Anvils), per-card samples.
+pub type Scan = (usize, Vec<Option<CardChoice>>, Vec<Sample>);
 
 /// The most confident title among the OCR lines along with its match score. Adjacent lines are
 /// also tried joined, because the glow on a hovered card can split its title ("In" / "rnal Conduit").

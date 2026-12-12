@@ -1,6 +1,7 @@
 // No console window: the app lives in the notification area and logs to a file.
 #![windows_subsystem = "windows"]
 
+mod anvils;
 mod augment_icons;
 mod builds;
 mod diag;
@@ -181,7 +182,7 @@ enum WorkerEvent {
         /// Dataset generation the cards were recognized against.
         generation: u64,
         count: usize,
-        cards: Vec<Option<tiers::CardStats>>,
+        cards: Vec<Option<scan::CardChoice>>,
         manual: bool,
         details: bool,
         any_miss: bool,
@@ -718,11 +719,11 @@ struct RenderedBuild {
     compact: bool,
 }
 
-/// The augment offer on screen, kept so it can be redrawn when the champion becomes known.
+/// The augment or Stat Anvil offer on screen, kept so it can be redrawn when live state updates.
 #[derive(Clone)]
 struct OfferState {
     count: usize,
-    cards: Vec<Option<tiers::CardStats>>,
+    cards: Vec<Option<scan::CardChoice>>,
     details: bool,
 }
 
@@ -895,6 +896,9 @@ impl App {
                 self.lane = self.lane.next();
                 println!("Build lane: {}", self.lane.label());
                 self.redraw_build();
+                if self.last_offer.is_some() {
+                    self.render_offer();
+                }
             }
             SAVE_DIAG_HOTKEY => {
                 self.save_diag("manual", None, None);
@@ -1013,8 +1017,8 @@ impl App {
         if stale {
             self.redraw_build();
         }
-        if champion_changed && self.last_offer.is_some() {
-            // The offer arrived before the champion was known: add its per-champion numbers.
+        if (champion_changed || inputs_changed) && self.last_offer.is_some() {
+            // Add per-champion augment numbers or refresh live Stat Anvil grades.
             self.render_offer();
         }
     }
@@ -1160,7 +1164,7 @@ impl App {
         let Some(slot) = scan::card_slot_at(area, offer.count, x, y) else {
             return;
         };
-        let Some(card) = offer.cards.get(slot).copied().flatten() else {
+        let Some(scan::CardChoice::Augment(card)) = offer.cards.get(slot).copied().flatten() else {
             return;
         };
         let Some(id) = self.data.augment_id(card) else {
@@ -1192,7 +1196,20 @@ impl App {
                     .map(|card| {
                         card.map_or_else(
                             || "?".to_string(),
-                            |c| self.data.augment_name(c).to_string(),
+                            |c| match c {
+                                scan::CardChoice::Augment(card) => {
+                                    self.data.augment_name(card).to_string()
+                                }
+                                scan::CardChoice::Anvil(anvil) => match anvil.roll {
+                                    Some(roll) => format!(
+                                        "{} (+{}{})",
+                                        anvil.shard.name(),
+                                        roll,
+                                        if anvil.percent { "%" } else { "" }
+                                    ),
+                                    None => anvil.shard.name().to_string(),
+                                },
+                            },
                         )
                     })
                     .collect()
@@ -1342,93 +1359,158 @@ impl App {
         let recognized = cards.iter().flatten().count();
         let data = &*self.data;
         let champion = self.champion.as_deref();
-        let verdict = data.evaluate_offer(champion, &cards);
-        let reroll = !details && verdict.recommend_reroll;
-        let picks = champion.and_then(|name| {
-            let needs_load = match &self.cached_picks {
-                Some((patch, cached_champ, _)) => patch != &data.patch || cached_champ != name,
-                None => true,
-            };
-            if needs_load {
-                let loaded = tiers::ChampionPicks::load(&data.patch, name);
-                self.cached_picks = Some((data.patch.clone(), name.to_string(), loaded));
-            }
-            self.cached_picks.as_ref().and_then(|(_, _, p)| p.as_ref())
-        });
         let centers = scan::card_centers(width, height, count);
-        let badges: Vec<Badge> = (0..count)
-            .map(|index| {
-                let card = cards.get(index).copied().flatten();
-                let champion_stats = champion
-                    .zip(card)
-                    .and_then(|(name, card)| data.champion_stats(name, card));
-                let is_best =
-                    !details && !reroll && recognized >= 2 && verdict.best_index == Some(index);
-                let label =
-                    card.map(|card| badge_text(card, champion_stats.filter(|_| !details), is_best));
-                let build_hint = card.filter(|_| !details).and_then(|card| {
-                    picks
-                        .as_ref()
-                        .and_then(|picks| picks.weapon_items(data, card))
-                        .map(|items| {
-                            let names: Vec<&str> = items.iter().map(String::as_str).collect();
-                            BuildLine::new(items.join(" / "), &names)
-                        })
-                        .or_else(|| {
-                            data.is_weapon_of_destiny(card)
-                                .then(|| champion.and_then(|id| weapon_line(&self.builds, id)))
-                                .flatten()
-                        })
-                        .or_else(|| {
-                            data.augment_item_hint(card).map(|(label, items)| {
-                                BuildLine::new(format!("{label}: {}", items.join(" / ")), items)
-                            })
-                        })
-                });
-                Badge {
-                    center: centers[index],
-                    grade: card.map(|card| champion_stats.map_or(card.tier, |stats| stats.tier)),
-                    label: label.unwrap_or_default().encode_utf16().collect(),
-                    is_best,
-                    build_hint,
-                    champion_pick: picks
-                        .as_ref()
-                        .zip(card)
-                        .and_then(|(picks, card)| picks.match_share(data, card))
-                        .map(|(share, count)| {
-                            format!("CN {share:.2}% match share  ·  {count} picks")
-                                .encode_utf16()
-                                .collect()
-                        }),
-                    hint: card
-                        .and_then(|card| {
-                            if details {
-                                card.rank_change
-                                    .map(|change| format!("Global rank move {change:+}"))
-                            } else {
-                                champion
-                                    .and_then(|name| data.combo_hint(name, card))
-                                    .map(|partner| format!("Combo with {partner}"))
-                            }
-                        })
-                        .map(|label| label.encode_utf16().collect()),
-                }
-            })
-            .collect();
-        HEADER.replace(if recognized == 0 {
-            Some(Header::plain("No augment cards found".to_string()))
-        } else if details {
-            let mut label = format!("Patch {}", data.patch);
-            if let Some(date) = &data.stats_date {
-                label.push_str("  ·  Stats ");
-                label.push_str(date);
-            }
-            Some(Header::plain(label))
-        } else if reroll {
-            Some(Header::reroll())
+        let anvil_count = cards
+            .iter()
+            .filter(|c| matches!(c, Some(scan::CardChoice::Anvil(_))))
+            .count();
+        let aug_count = recognized.saturating_sub(anvil_count);
+        let is_anvil_offer = anvil_count > 0 && anvil_count >= aug_count;
+        let (badges, header) = if is_anvil_offer {
+            let anvil_cards: Vec<Option<anvils::AnvilCard>> = (0..count)
+                .map(|i| match cards.get(i).copied().flatten() {
+                    Some(scan::CardChoice::Anvil(a)) => Some(a),
+                    _ => None,
+                })
+                .collect();
+            let profile = self.builds.anvil_profile(
+                champion,
+                &self.loadout,
+                self.lane,
+                &self.picked_augments,
+            );
+            let scored = anvils::evaluate_offer(&anvil_cards, &profile);
+            let badges: Vec<Badge> = (0..count)
+                .map(|index| {
+                    let entry = scored.get(index).and_then(|s| s.as_ref());
+                    let is_best = !details && recognized >= 2 && entry.is_some_and(|s| s.is_best);
+                    let label = entry.map(|s| {
+                        if is_best {
+                            format!("★ BEST  ·  {}", s.reason)
+                        } else {
+                            s.reason.clone()
+                        }
+                    });
+                    Badge {
+                        center: centers[index],
+                        grade: entry.map(|s| s.grade),
+                        label: label.unwrap_or_default().encode_utf16().collect(),
+                        is_best,
+                        build_hint: None,
+                        champion_pick: None,
+                        hint: None,
+                    }
+                })
+                .collect();
+            let header = if details {
+                let lane_name = match profile.lane {
+                    anvils::AnvilLane::Ad => "AD",
+                    anvils::AnvilLane::Ap => "AP",
+                    anvils::AnvilLane::Tank => "Tank",
+                    anvils::AnvilLane::Hybrid => "Hybrid",
+                };
+                Some(Header::plain(format!("Stat Anvil  ·  {lane_name} profile")))
+            } else {
+                None
+            };
+            (badges, header)
         } else {
-            None
-        });
+            let aug_cards: Vec<Option<tiers::CardStats>> = (0..count)
+                .map(|i| match cards.get(i).copied().flatten() {
+                    Some(scan::CardChoice::Augment(c)) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            let verdict = data.evaluate_offer(champion, &aug_cards);
+            let reroll = !details && verdict.recommend_reroll;
+            let picks = champion.and_then(|name| {
+                let needs_load = match &self.cached_picks {
+                    Some((patch, cached_champ, _)) => patch != &data.patch || cached_champ != name,
+                    None => true,
+                };
+                if needs_load {
+                    let loaded = tiers::ChampionPicks::load(&data.patch, name);
+                    self.cached_picks = Some((data.patch.clone(), name.to_string(), loaded));
+                }
+                self.cached_picks.as_ref().and_then(|(_, _, p)| p.as_ref())
+            });
+            let badges: Vec<Badge> = (0..count)
+                .map(|index| {
+                    let card = aug_cards.get(index).copied().flatten();
+                    let champion_stats = champion
+                        .zip(card)
+                        .and_then(|(name, card)| data.champion_stats(name, card));
+                    let is_best =
+                        !details && !reroll && recognized >= 2 && verdict.best_index == Some(index);
+                    let label = card
+                        .map(|card| badge_text(card, champion_stats.filter(|_| !details), is_best));
+                    let build_hint = card.filter(|_| !details).and_then(|card| {
+                        picks
+                            .as_ref()
+                            .and_then(|picks| picks.weapon_items(data, card))
+                            .map(|items| {
+                                let names: Vec<&str> = items.iter().map(String::as_str).collect();
+                                BuildLine::new(items.join(" / "), &names)
+                            })
+                            .or_else(|| {
+                                data.is_weapon_of_destiny(card)
+                                    .then(|| champion.and_then(|id| weapon_line(&self.builds, id)))
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                data.augment_item_hint(card).map(|(label, items)| {
+                                    BuildLine::new(format!("{label}: {}", items.join(" / ")), items)
+                                })
+                            })
+                    });
+                    Badge {
+                        center: centers[index],
+                        grade: card
+                            .map(|card| champion_stats.map_or(card.tier, |stats| stats.tier)),
+                        label: label.unwrap_or_default().encode_utf16().collect(),
+                        is_best,
+                        build_hint,
+                        champion_pick: picks
+                            .as_ref()
+                            .zip(card)
+                            .and_then(|(picks, card)| picks.match_share(data, card))
+                            .map(|(share, count)| {
+                                format!("CN {share:.2}% match share  ·  {count} picks")
+                                    .encode_utf16()
+                                    .collect()
+                            }),
+                        hint: card
+                            .and_then(|card| {
+                                if details {
+                                    card.rank_change
+                                        .map(|change| format!("Global rank move {change:+}"))
+                                } else {
+                                    champion
+                                        .and_then(|name| data.combo_hint(name, card))
+                                        .map(|partner| format!("Combo with {partner}"))
+                                }
+                            })
+                            .map(|label| label.encode_utf16().collect()),
+                    }
+                })
+                .collect();
+            let header = if recognized == 0 {
+                Some(Header::plain("No augment or anvil cards found".to_string()))
+            } else if details {
+                let mut label = format!("Patch {}", data.patch);
+                if let Some(date) = &data.stats_date {
+                    label.push_str("  ·  Stats ");
+                    label.push_str(date);
+                }
+                Some(Header::plain(label))
+            } else if reroll {
+                Some(Header::reroll())
+            } else {
+                None
+            };
+            (badges, header)
+        };
+        HEADER.replace(header);
         BADGES.replace(badges);
         let target = RECT {
             left: area.left,

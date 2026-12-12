@@ -11,7 +11,11 @@ sample size), graded S–D against the champion, and the best card gets a gold
 **★ BEST** border. If every recognized card loses win rate for your champion, the
 header turns red and says **REROLL**. Augments that reshape a build (Jeweled
 Gauntlet, Tank Engine, Steel Your Heart and similar) list the items to plan
-around. The rounded badges sit inside the lower part of each card. They are
+around. When a **Stat Anvil** offer opens, it grades all 24 official stat shards
+(**S–D** with a gold **★ BEST** border) using your live champion, build lane,
+crit cap, picked build-warping augments (**escAPADe**, **ADAPt**, **Jeweled
+Gauntlet**, **Dual Wield**, **Tank Engine**), enemy team threats, and the
+rolled stat magnitude. The rounded badges sit inside the lower part of each card. They are
 click-through and stay up for as long as the offer is open, and hide when it
 closes or League loses focus.
 

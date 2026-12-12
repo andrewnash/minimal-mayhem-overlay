@@ -861,6 +861,187 @@ impl Builds {
                 .any(|&raw| self.has_tag(item_key(raw), "SpellDamage"))
     }
 
+    /// Builds a live Stat Anvil scoring profile for `champion` (using real build lane, crit cap,
+    /// attack-speed need, picked build-warping augments, and enemy team threats).
+    pub fn anvil_profile(
+        &self,
+        champion: Option<&str>,
+        loadout: &Loadout,
+        override_lane: LaneOverride,
+        picked_augments: &[String],
+    ) -> crate::anvils::AnvilProfile {
+        use crate::anvils::{AnvilLane, AnvilProfile};
+
+        let mut enemy_ap = 0usize;
+        let mut enemy_ad = 0usize;
+        let mut enemy_tanks = 0usize;
+        for enemy in &loadout.enemies {
+            match self.enemy_threat(enemy) {
+                Threat::Magic => enemy_ap += 1,
+                Threat::Physical => enemy_ad += 1,
+                Threat::Tank => enemy_tanks += 1,
+                Threat::Support => {}
+            }
+        }
+        let has_aug = |id: &str| {
+            picked_augments
+                .iter()
+                .any(|a| a == id || a.strip_prefix("quest_") == Some(id))
+        };
+        let ap_to_ad = has_aug("escapade") || self.infers_escapade(loadout);
+        let ad_to_ap = has_aug("adapt");
+        let spell_crit = has_aug("jeweled_gauntlet");
+        let dual_wield = has_aug("dual_wield");
+        let mut hp_stacker = has_aug("tank_engine") || has_aug("steel_your_heart");
+
+        let owned: Vec<u32> = loadout
+            .items
+            .iter()
+            .map(|&id| item_key(id))
+            .filter(|id| self.items.contains_key(id))
+            .collect();
+        let legendaries: Vec<u32> = owned
+            .iter()
+            .copied()
+            .filter(|&id| !self.is_boots(id))
+            .collect();
+        if legendaries
+            .iter()
+            .any(|&id| self.name(id) == Some("Heartsteel"))
+        {
+            hp_stacker = true;
+        }
+        let owned_ad = legendaries
+            .iter()
+            .filter(|&&id| self.is_pure_ad(id))
+            .count();
+        let owned_ap = legendaries
+            .iter()
+            .filter(|&&id| self.is_pure_ap(id))
+            .count();
+        let owned_tank = legendaries
+            .iter()
+            .filter(|&&id| self.is_pure_tank(id))
+            .count();
+        let owned_crit = legendaries
+            .iter()
+            .filter(|&&id| self.has_tag(id, "CriticalStrike"))
+            .count();
+
+        let entry = champion.and_then(|c| self.champions.get(c));
+        let champ_threat = champion.map(|c| self.champion_threat(c));
+        let lane = match override_lane {
+            LaneOverride::Ad => AnvilLane::Ad,
+            LaneOverride::Ap => AnvilLane::Ap,
+            LaneOverride::Tank => AnvilLane::Tank,
+            LaneOverride::Auto => {
+                if owned_ad > 0 && owned_ap == 0 {
+                    AnvilLane::Ad
+                } else if owned_ap > 0 && owned_ad == 0 {
+                    AnvilLane::Ap
+                } else if owned_tank >= 2 && owned_ad == 0 && owned_ap == 0 {
+                    AnvilLane::Tank
+                } else if owned_ad > 0 && owned_ap > 0 {
+                    AnvilLane::Hybrid
+                } else if let Some(entry) = entry {
+                    if champ_threat == Some(Threat::Tank) {
+                        AnvilLane::Tank
+                    } else {
+                        match self.default_lane(entry) {
+                            BuildLane::Ad => AnvilLane::Ad,
+                            BuildLane::Ap => AnvilLane::Ap,
+                            BuildLane::Tank => AnvilLane::Tank,
+                            BuildLane::Open => {
+                                // Use the highest-WR valid route's damage leaning if Open.
+                                let best_route = entry
+                                    .routes
+                                    .iter()
+                                    .filter(|r| !self.route_has_conflict(&r.items))
+                                    .max_by(|a, b| a.win.total_cmp(&b.win));
+                                if let Some(route) = best_route {
+                                    let rad = route
+                                        .items
+                                        .iter()
+                                        .filter(|&&id| self.is_pure_ad(id))
+                                        .count();
+                                    let rap = route
+                                        .items
+                                        .iter()
+                                        .filter(|&&id| self.is_pure_ap(id))
+                                        .count();
+                                    if rad >= 2 && rap == 0 {
+                                        AnvilLane::Ad
+                                    } else if rap >= 2 && rad == 0 {
+                                        AnvilLane::Ap
+                                    } else {
+                                        AnvilLane::Hybrid
+                                    }
+                                } else {
+                                    AnvilLane::Hybrid
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    AnvilLane::Hybrid
+                }
+            }
+        };
+
+        let crit_cap = champion.map_or(4, Self::crit_cap);
+        let crit_capped = owned_crit >= crit_cap;
+        let wants_crit = lane == AnvilLane::Ad
+            && (owned_crit > 0
+                || entry.is_some_and(|e| {
+                    e.items
+                        .iter()
+                        .take(5)
+                        .filter(|&&(id, ..)| self.has_tag(id, "CriticalStrike"))
+                        .count()
+                        >= 2
+                }));
+        let wants_as = lane == AnvilLane::Ad
+            && champion
+                .zip(entry)
+                .is_some_and(|(c, e)| self.champion_needs_as(c, e));
+        let wants_lethality = lane == AnvilLane::Ad
+            && !wants_as
+            && (legendaries
+                .iter()
+                .any(|&id| self.has_tag(id, "ArmorPenetration"))
+                || entry.is_some_and(|e| {
+                    e.items
+                        .iter()
+                        .take(5)
+                        .filter(|&&(id, ..)| self.has_tag(id, "ArmorPenetration"))
+                        .count()
+                        >= 2
+                }));
+        let is_enchanter = champ_threat == Some(Threat::Support)
+            || legendaries.iter().any(|&id| self.is_enchanter(id));
+
+        AnvilProfile {
+            lane,
+            wants_crit,
+            crit_capped,
+            wants_as,
+            wants_lethality,
+            is_enchanter,
+            ap_to_ad,
+            ad_to_ap,
+            hp_stacker,
+            spell_crit,
+            dual_wield,
+            enemy_ap,
+            enemy_ad,
+            enemy_tanks,
+            early_game: loadout.game_time > 0.0
+                && loadout.game_time < 360.0
+                && legendaries.len() <= 2,
+            full_build: legendaries.len() >= 5,
+        }
+    }
+
     /// Plan the next purchases, adapting to forced lane and any picked build-warping augments.
     pub fn plan_with_augments(
         &self,
