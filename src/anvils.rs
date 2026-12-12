@@ -205,6 +205,31 @@ fn recognize_title(text: &str) -> Option<(AnvilShard, f64)> {
     if norm.len() < 8 {
         return None;
     }
+    // Exact match first, then unique prefix match for hover-clipped titles ("Attack Damage Sh").
+    if let Some(&(_, shard)) = SHARD_ALIASES.iter().find(|&&(alias, _)| alias == norm) {
+        return Some((shard, 1.0));
+    }
+    if norm.len() >= 11 {
+        let mut prefix_hit: Option<AnvilShard> = None;
+        let mut ambiguous = false;
+        for &(alias, shard) in SHARD_ALIASES {
+            if alias.starts_with(&norm) {
+                match prefix_hit {
+                    None => prefix_hit = Some(shard),
+                    Some(prev) if prev == shard => {}
+                    Some(_) => {
+                        ambiguous = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(shard) = prefix_hit
+            && !ambiguous
+        {
+            return Some((shard, 0.95));
+        }
+    }
     let mut best: Option<(AnvilShard, f64)> = None;
     let mut runner_up = 0.0f64;
     for &(alias, shard) in SHARD_ALIASES {
@@ -225,7 +250,8 @@ fn recognize_title(text: &str) -> Option<(AnvilShard, f64)> {
     })
 }
 
-/// Extracts the first `+N` or `+N%` stat roll from OCR tooltip lines (e.g. `+35 Attack Damage`).
+/// Extracts the first `+N` / `+N%` or standalone leading `N` / `N%` stat roll from OCR tooltip
+/// lines (e.g. `+35 Attack Damage`, `45`, `20 Ability`).
 fn parse_roll(lines: &[String]) -> (Option<u16>, bool) {
     for line in lines {
         let bytes = line.as_bytes();
@@ -247,6 +273,23 @@ fn parse_roll(lines: &[String]) -> (Option<u16>, bool) {
                     return (Some(val), percent);
                 }
             }
+        }
+    }
+    // Fallback: Windows OCR often drops the leading `+` next to stat icons ("45", "20 Ability").
+    for line in lines {
+        let trimmed = line.trim_start();
+        let bytes = trimmed.as_bytes();
+        let mut j = 0;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > 0
+            && (j == bytes.len() || bytes[j] == b'%' || bytes[j] == b' ')
+            && let Ok(val) = trimmed[..j].parse::<u16>()
+            && (1..=2000).contains(&val)
+        {
+            let percent = bytes.get(j) == Some(&b'%');
+            return (Some(val), percent);
         }
     }
     (None, false)
@@ -652,10 +695,15 @@ mod tests {
         assert_eq!(card.roll, Some(18));
         assert!(card.percent);
 
-        // Fuzzy OCR resilience on split/noisy lines.
+        // Fuzzy OCR resilience on split/clipped lines & bare numbers without leading '+'.
         let split = vec!["Heal & Shield".to_string(), "Power Shard".to_string()];
         let (card, _) = recognize_lines(&split).unwrap();
         assert_eq!(card.shard, AnvilShard::HealShieldPower);
+
+        let clipped = vec!["Attack Damage Sh".to_string(), "35".to_string()];
+        let (card, _) = recognize_lines(&clipped).unwrap();
+        assert_eq!(card.shard, AnvilShard::AttackDamage);
+        assert_eq!(card.roll, Some(35));
 
         // Random text is rejected.
         assert!(recognize_lines(&["Gain Move Sp".to_string(), "ward.".to_string()]).is_none());

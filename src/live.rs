@@ -74,6 +74,7 @@ impl LiveClient {
                     prev_champ == champion
                         && prev.same_build_inputs(&loadout)
                         && prev.in_shop_window() == loadout.in_shop_window()
+                        && (prev.game_time > 0.0) == (loadout.game_time > 0.0)
                 });
                 self.last_state = Some((champion.to_string(), loadout.clone()));
                 if unchanged {

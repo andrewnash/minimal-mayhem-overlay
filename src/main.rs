@@ -73,6 +73,11 @@ const LIVE_POLL: Duration = Duration::from_secs(3);
 const LIVE_SHOP_POLL: Duration = Duration::from_millis(500);
 /// How long the "No augment cards found" notice stays up.
 const EMPTY_NOTICE_MS: u32 = 4000;
+/// Low-cost 1s focus watchdog active while unfocused, plus a brief 10s post-focus Z-order guard
+/// so League's loading-screen -> DirectX transition can never bury the overlay behind the game.
+const FOCUS_WATCH_TIMER: usize = 2;
+const FOCUS_WATCH_MS: u32 = 1000;
+const ZORDER_GUARD_TICKS: u8 = 10;
 /// Minimum time between saved scan samples, and the most sample files kept on disk.
 const SAMPLE_GAP: Duration = Duration::from_secs(2);
 const MAX_SAMPLE_FILES: usize = 600;
@@ -696,11 +701,15 @@ fn run(check_ocr: bool) -> Result<()> {
             last_offer: None,
             offer_shown: false,
             cached_picks: None,
+            zorder_guard: 0,
             hotkeys_on: false,
             generation: 0,
         };
-        // League may already be focused at launch.
+        // League may already be focused at launch; arm the 1s watchdog when unfocused.
         app.sync_focus();
+        if app.game.is_none() {
+            SetTimer(Some(build_overlay), FOCUS_WATCH_TIMER, FOCUS_WATCH_MS, None);
+        }
 
         let mut message = MSG::default();
         loop {
@@ -724,6 +733,7 @@ fn run(check_ocr: bool) -> Result<()> {
                 tray::REFRESH_DATA => app.refresh_data(),
                 tray::SAVE_DIAG => app.save_diag("manual", None, None),
                 WM_TIMER if message.hwnd == overlay => app.notice_expired(),
+                WM_TIMER if message.hwnd == build_overlay => app.watch_tick(),
                 _ => {
                     DispatchMessageW(&message);
                     // A modal tray menu swallows thread messages, so catch up on anything missed.
@@ -811,6 +821,8 @@ struct App {
     offer_shown: bool,
     /// Cached optional `champion-picks.json` for `(patch, champion)` so `render_offer` never hits disk.
     cached_picks: Option<(String, String, Option<tiers::ChampionPicks>)>,
+    /// Remaining 1s ticks after gaining focus to verify League hasn't jumped above the overlay.
+    zorder_guard: u8,
     hotkeys_on: bool,
     generation: u64,
 }
@@ -834,8 +846,38 @@ impl App {
         }
     }
 
+    /// Runs on the 1s watchdog timer: catches League launching when unfocused, and during the
+    /// first 10s after focus ensures League's DirectX transition never buries the overlay.
+    fn watch_tick(&mut self) {
+        self.sync_focus();
+        let Some(game) = self.game else {
+            return;
+        };
+        if self.build_shown && unsafe { is_below(self.build_overlay, game) } {
+            self.redraw_build();
+        }
+        if self.offer_shown && unsafe { is_below(self.overlay, game) } {
+            self.render_offer();
+        }
+        if self.zorder_guard > 0 {
+            self.zorder_guard -= 1;
+        }
+        if self.zorder_guard == 0 {
+            let _ = unsafe { KillTimer(Some(self.build_overlay), FOCUS_WATCH_TIMER) };
+        }
+    }
+
     fn gain_focus(&mut self, game: HWND) {
         self.game = Some(game);
+        self.zorder_guard = ZORDER_GUARD_TICKS;
+        unsafe {
+            SetTimer(
+                Some(self.build_overlay),
+                FOCUS_WATCH_TIMER,
+                FOCUS_WATCH_MS,
+                None,
+            );
+        }
         if self.last_game != Some(game) {
             // A new game window: forget the previous game's champion, items and lane choice.
             self.last_game = Some(game);
@@ -863,6 +905,14 @@ impl App {
         self.last_offer = None;
         self.rendered = None;
         self.shared.update(|control| control.focused_game = None);
+        unsafe {
+            SetTimer(
+                Some(self.build_overlay),
+                FOCUS_WATCH_TIMER,
+                FOCUS_WATCH_MS,
+                None,
+            );
+        }
     }
 
     fn set_hotkeys(&mut self, on: bool) {
@@ -1062,16 +1112,30 @@ impl App {
         let match_started = self.loadout.game_time <= 0.0 && fresh.game_time > 0.0;
         if champion_changed || match_started {
             // Loading screen -> live match transition: League's DirectX surface can assert itself
-            // over topmost windows once the match finishes loading, so re-assert HWND_TOPMOST once.
+            // over topmost windows once the match finishes loading, so re-assert HWND_TOPMOST and
+            // arm the brief Z-order guard for 10s.
             self.build_shown = false;
             self.build_rect = None;
             self.offer_rect = None;
+            self.zorder_guard = ZORDER_GUARD_TICKS;
+            unsafe {
+                SetTimer(
+                    Some(self.build_overlay),
+                    FOCUS_WATCH_TIMER,
+                    FOCUS_WATCH_MS,
+                    None,
+                );
+            }
         }
         self.champion = Some(champion);
         self.loadout = fresh;
+        let buried = self
+            .game
+            .is_some_and(|game| self.build_shown && unsafe { is_below(self.build_overlay, game) });
         let stale = self.rendered.as_ref().is_none_or(|rendered| {
             champion_changed
                 || match_started
+                || buried
                 || inputs_changed
                 || shop_changed
                 || rendered.lane != self.lane
@@ -1586,18 +1650,9 @@ impl App {
                 + HINT_HEIGHT,
         };
         unsafe {
-            if !self.offer_shown || self.offer_rect != Some(target) {
-                let shown = preserve_clip_cursor(|| {
-                    SetWindowPos(
-                        self.overlay,
-                        Some(HWND_TOPMOST),
-                        target.left,
-                        target.top,
-                        target.right - target.left,
-                        target.bottom - target.top,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    )
-                });
+            if !self.offer_shown || self.offer_rect != Some(target) || is_below(self.overlay, game)
+            {
+                let shown = position_topmost(self.overlay, target);
                 if let Err(error) = shown {
                     eprintln!("Could not show the augment badges: {error}");
                     return;
@@ -1896,6 +1951,56 @@ unsafe fn preserve_clip_cursor<T>(action: impl FnOnce() -> T) -> T {
     }
 }
 
+/// True when `game` sits above `overlay` in Windows' Z-order (e.g. after League finishes loading
+/// screen and its DirectX swapchain promotes itself above an already-visible overlay).
+unsafe fn is_below(overlay: HWND, game: HWND) -> bool {
+    unsafe {
+        let mut cursor = GetWindow(overlay, GW_HWNDPREV).ok();
+        let mut steps = 0;
+        while let Some(hwnd) = cursor {
+            if hwnd == game {
+                return true;
+            }
+            steps += 1;
+            if steps >= 64 {
+                break;
+            }
+            cursor = GetWindow(hwnd, GW_HWNDPREV).ok();
+        }
+        false
+    }
+}
+
+/// Positions `overlay` in the topmost band above League. If `overlay` is already visible, cycles
+/// `HWND_NOTOPMOST -> HWND_TOPMOST` so Windows DWM drops League's DirectFlip plane and composites
+/// the overlay on top without requiring an Alt-Tab.
+unsafe fn position_topmost(overlay: HWND, target: RECT) -> Result<()> {
+    unsafe {
+        preserve_clip_cursor(|| {
+            if IsWindowVisible(overlay).as_bool() {
+                let _ = SetWindowPos(
+                    overlay,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            SetWindowPos(
+                overlay,
+                Some(HWND_TOPMOST),
+                target.left,
+                target.top,
+                target.right - target.left,
+                target.bottom - target.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        })
+    }
+}
+
 /// Pins the item-build panel to the game's top-right corner once, then repaints in place so
 /// compact/expanded switches never call `SetWindowPos` or disrupt League's mouse clip border.
 unsafe fn show_build(
@@ -1923,18 +2028,8 @@ unsafe fn show_build(
     BUILD_ROWS.replace(rows);
     BUILD_COMPACT.set(compact);
     unsafe {
-        if !*was_shown || *shown_rect != Some(target) {
-            preserve_clip_cursor(|| {
-                SetWindowPos(
-                    build_overlay,
-                    Some(HWND_TOPMOST),
-                    target.left,
-                    target.top,
-                    target.right - target.left,
-                    target.bottom - target.top,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                )
-            })?;
+        if !*was_shown || *shown_rect != Some(target) || is_below(build_overlay, game) {
+            position_topmost(build_overlay, target)?;
             report_visibility(build_overlay);
             *shown_rect = Some(target);
         }
