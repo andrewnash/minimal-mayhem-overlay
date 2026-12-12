@@ -16,6 +16,7 @@ use std::{
 };
 
 use crate::{
+    augment_icons,
     dxgi::{DxgiCapture, DxgiCapturer},
     tiers::{CardStats, Tiers},
 };
@@ -83,7 +84,27 @@ fn card_rect(game: RECT, count: usize, index: usize) -> RECT {
     }
 }
 
-/// Horizontal strip covering every title crop of both layouts, so one `BitBlt` serves all cards.
+/// Screen rectangle of one card's augment icon (centered above the title at 28.5% of game height,
+/// sized to 43% of card spacing — measured on live 1440p captures and `augment-overlay.png`).
+pub fn icon_rect(game: RECT, count: usize, index: usize) -> RECT {
+    let width = game.right - game.left;
+    let height = game.bottom - game.top;
+    let centers = card_centers(width, height, count);
+    let spacing = (height * 34 / 100).min(width / 4);
+    let size = (spacing * 43 / 100).max(16);
+    let center_x = game.left + centers[index];
+    let center_y = game.top + height * 285 / 1000;
+    let left = center_x - size / 2;
+    let top = center_y - size / 2;
+    RECT {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    }
+}
+
+/// Horizontal strip covering every icon and title crop of both layouts, so one capture serves all cards.
 pub fn strip_rect(game: RECT) -> Option<RECT> {
     if game.right - game.left < 8 || game.bottom - game.top < 8 {
         return None;
@@ -91,11 +112,17 @@ pub fn strip_rect(game: RECT) -> Option<RECT> {
     let widest = *CARD_COUNTS.last()?;
     let first = card_rect(game, widest, 0);
     let last = card_rect(game, widest, widest - 1);
+    let first_icon = icon_rect(game, widest, 0);
+    let last_icon = icon_rect(game, widest, widest - 1);
+    let icon_pad = ((first_icon.bottom - first_icon.top) / 16).max(2);
     let rect = RECT {
-        left: first.left,
-        top: first.top,
-        right: last.right,
-        bottom: first.bottom,
+        left: first.left.min(first_icon.left).max(game.left),
+        top: (first_icon.top - icon_pad).min(first.top).max(game.top),
+        right: last.right.max(last_icon.right).min(game.right),
+        bottom: first
+            .bottom
+            .max(first_icon.bottom + icon_pad)
+            .min(game.bottom),
     };
     (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
 }
@@ -704,8 +731,10 @@ impl TitleCache {
     }
 }
 
-/// Reads all slots of a `count`-card layout in one parallel OCR batch, skipping OCR for any slot
-/// already present in `cache` (when `use_cache` is true).
+/// Reads slots of a `count`-card layout using our 3-tier recognition pipeline:
+/// 1) `TitleCache` hash hit (~0.005 ms),
+/// 2) pure-Rust augment icon ZNCC template match (~0.05 ms),
+/// 3) single-round parallel Windows OCR fallback only for uncached shared/generic icons.
 fn ocr_cards_with_cache(
     engines: &[OcrEngine],
     tiers: &Tiers,
@@ -720,20 +749,38 @@ fn ocr_cards_with_cache(
     let mut reads = Vec::with_capacity(indices.len());
     let mut uncached = Vec::new();
     for &index in indices {
-        if use_cache
-            && let Some(&hash) = hashes.get(index)
-            && let Some(stats) = cache.lookup(game, hash, tiers)
-        {
-            reads.push((
-                index,
-                Some(stats),
-                Sample {
-                    matched: true,
-                    score: 1.0,
-                    ..Sample::default()
-                },
-            ));
-            continue;
+        if use_cache {
+            if let Some(&hash) = hashes.get(index)
+                && let Some(stats) = cache.lookup(game, hash, tiers)
+            {
+                reads.push((
+                    index,
+                    Some(stats),
+                    Sample {
+                        matched: true,
+                        score: 1.0,
+                        lines: vec!["[cache]".to_string()],
+                        ..Sample::default()
+                    },
+                ));
+                continue;
+            }
+            let icon_box = icon_rect(game, count, index);
+            if let Some(hit) = augment_icons::match_in_strip(strip.pixels, strip.rect, icon_box)
+                && let Some(stats) = tiers.by_id(hit.id)
+            {
+                reads.push((
+                    index,
+                    Some(stats),
+                    Sample {
+                        matched: true,
+                        score: hit.score as f64,
+                        lines: vec![format!("[icon:{}:{:.2}]", hit.id, hit.score)],
+                        ..Sample::default()
+                    },
+                ));
+                continue;
+            }
         }
         uncached.push(index);
     }
@@ -1210,13 +1257,16 @@ mod tests {
                 let card = card_rect(GAME, count, index);
                 assert!(card.left >= strip.left && card.right <= strip.right);
                 assert!(card.top >= strip.top && card.bottom <= strip.bottom);
+                let icon = icon_rect(GAME, count, index);
+                let shift = ((icon.bottom - icon.top) / 20).max(1);
+                assert!(icon.left >= strip.left && icon.right <= strip.right);
+                assert!(icon.top - shift >= strip.top && icon.bottom + shift <= strip.bottom);
             }
         }
         let outer = [card_rect(GAME, 4, 0), card_rect(GAME, 4, 3)];
         assert_eq!(strip.left, outer[0].left);
         assert_eq!(strip.right, outer[1].right);
-        assert_eq!(strip.top, GAME.top + 1440 * 33 / 100);
-        assert_eq!(strip.bottom - strip.top, 1440 * 19 / 100);
+        assert_eq!(strip.bottom, outer[0].bottom);
         assert!(strip_rect(RECT::default()).is_none());
     }
 

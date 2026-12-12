@@ -72,11 +72,13 @@ tells the app when League gains or loses focus, and every shortcut is a
 and live-client threads sleep on a condition variable: **0% CPU** and no wakeups
 outside the League window. When League loses focus the badges and build panel hide
 immediately. While League is focused, the scanner uses GPU-backed **DXGI Desktop
-Duplication** (with automatic GDI fallback) to watch the title strip every 50 ms
+Duplication** (with automatic GDI fallback) to watch the card strip every 50 ms
 (33 ms while an offer is open), skips unchanged frames with zero copy, matches
 previously seen augments in microseconds via a persistent title-hash cache
-(`title-cache.tsv`), and runs downscaled single-round parallel OCR only for new
-cards. A separate live-client thread polls League's loopback API every 500 ms
+(`title-cache.tsv`) and pure-Rust **augment icon template matching** (bundled
+16×16 sqrt-luminance ZNCC templates for unique augment silhouettes), and runs
+downscaled single-round parallel Windows OCR only for shared/generic icons or
+manual **F8** rescans. A separate live-client thread polls League's loopback API every 500 ms
 while you can shop (3 seconds during combat) and skips repaints whenever your
 build-relevant state hasn't changed. Clean offers and rerolls write nothing to
 disk; only misread cards (or a manual **Ctrl+Shift+D**) save compact diagnostic

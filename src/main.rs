@@ -1,6 +1,7 @@
 // No console window: the app lives in the notification area and logs to a file.
 #![windows_subsystem = "windows"]
 
+mod augment_icons;
 mod builds;
 mod diag;
 mod dxgi;
