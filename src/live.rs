@@ -183,6 +183,13 @@ fn snapshot_from_response<'a>(data: &'a Dataset, response: &[u8]) -> Option<(&'a
             current_gold: active.current_gold,
             ability_power: active.champion_stats.ability_power,
             attack_damage: active.champion_stats.attack_damage,
+            level: active.level,
+            skill_levels: [
+                active.abilities.q.ability_level,
+                active.abilities.w.ability_level,
+                active.abilities.e.ability_level,
+                active.abilities.r.ability_level,
+            ],
         },
     ))
 }
@@ -237,6 +244,29 @@ struct Player {
     current_gold: f64,
     #[serde(default)]
     champion_stats: ChampionStats,
+    #[serde(default)]
+    level: u8,
+    #[serde(default)]
+    abilities: Abilities,
+}
+
+#[derive(Deserialize, Default)]
+struct Abilities {
+    #[serde(rename = "Q", default)]
+    q: AbilityRank,
+    #[serde(rename = "W", default)]
+    w: AbilityRank,
+    #[serde(rename = "E", default)]
+    e: AbilityRank,
+    #[serde(rename = "R", default)]
+    r: AbilityRank,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AbilityRank {
+    #[serde(default)]
+    ability_level: u8,
 }
 
 #[derive(Deserialize, Default)]

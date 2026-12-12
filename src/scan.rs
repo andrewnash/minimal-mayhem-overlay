@@ -191,9 +191,24 @@ impl StripCapturer {
         }
     }
 
-    /// Fast capture for the live polling loop: uses DXGI Desktop Duplication when available so
-    /// unchanged frames cost ~0.01 ms with zero DWM stall, falling back to GDI when needed.
-    pub fn capture_fast(&mut self, game: RECT, allow_unchanged: bool) -> CaptureFrame<'_> {
+    /// Releases DXGI D3D11 and GDI DIB resources when League loses focus to keep idle RAM minimal.
+    pub fn release_resources(&mut self) {
+        self.dxgi = None;
+        self.dxgi_retry_at = None;
+        unsafe {
+            self.release_bitmap();
+        }
+    }
+
+    /// Fast capture for the live polling loop: uses DXGI Desktop Duplication when available. When
+    /// `use_probe` is true (no offer currently open), reads only a thin 12-row probe ribbon (~100 KB)
+    /// and skips the full ~3.8 MB strip copy unless at least two card slots look dark.
+    pub fn capture_fast(
+        &mut self,
+        game: RECT,
+        allow_unchanged: bool,
+        use_probe: bool,
+    ) -> CaptureFrame<'_> {
         let Some(rect) = strip_rect(game) else {
             return CaptureFrame::Unavailable;
         };
@@ -222,7 +237,13 @@ impl StripCapturer {
             FallbackGdi,
         }
         let step = if let Some(dxgi) = self.dxgi.as_mut() {
-            match dxgi.capture(rect) {
+            let probe_arg = use_probe.then(|| {
+                let pr = probe_ribbon_rect(game, rect);
+                (pr, move |pixels: &[u8], _pw: i32, _ph: i32| {
+                    probe_has_dark_panels(pixels, pr, game)
+                })
+            });
+            match dxgi.capture_with_probe(rect, probe_arg) {
                 Ok(DxgiCapture::Fresh) => DxgiStep::Fresh,
                 Ok(DxgiCapture::Unchanged) => {
                     if allow_unchanged {
@@ -391,6 +412,90 @@ fn luma(pixel: &[u8]) -> u32 {
 
 const DARK: u32 = 75;
 const BRIGHT: u32 = 175;
+
+/// Thin 12-row horizontal ribbon cutting through the dark interior of augment/anvil cards
+/// (~99 KB on 3840x1440 vs ~3.8 MB for the full strip — 38x less GPU readback while idle).
+fn probe_ribbon_rect(game: RECT, strip: RECT) -> RECT {
+    let height = game.bottom - game.top;
+    let top = (game.top + height * 43 / 100)
+        .max(strip.top)
+        .min((strip.bottom - 12).max(strip.top));
+    let bottom = (top + 12).min(strip.bottom);
+    RECT {
+        left: strip.left,
+        top,
+        right: strip.right,
+        bottom,
+    }
+}
+
+/// Fast dark-panel check on the 12-row probe ribbon: true when at least two card slots of either
+/// layout have >= 45% dark pixels (`luma <= 75`), indicating card panels may be on screen.
+fn probe_has_dark_panels(pixels: &[u8], probe: RECT, game: RECT) -> bool {
+    let stride = probe.right - probe.left;
+    let rows = probe.bottom - probe.top;
+    if stride <= 0 || rows <= 0 || pixels.len() < (stride * rows * 4) as usize {
+        return true;
+    }
+    CARD_COUNTS.into_iter().any(|count| {
+        (0..count)
+            .filter(|&index| {
+                let slot = card_rect(game, count, index);
+                let x0 = (slot.left - probe.left).clamp(0, stride);
+                let x1 = (slot.right - probe.left).clamp(0, stride);
+                let (mut samples, mut dark) = (0u32, 0u32);
+                for y in (0..rows).step_by(3) {
+                    let row = (y * stride) as usize;
+                    for x in (x0..x1).step_by(6) {
+                        let at = (row + x as usize) * 4;
+                        if let Some(px) = pixels.get(at..at + 4) {
+                            samples += 1;
+                            dark += (luma(px) <= DARK) as u32;
+                        }
+                    }
+                }
+                samples > 0 && dark * 20 >= samples * 9
+            })
+            .count()
+            >= 2
+    })
+}
+
+/// Shimmer-proof 8x8 coarse ternary signature of a card's title region. Hover glow nudges at most
+/// 1-3 cells; a real reroll or offer close flips 15-45 cells.
+type CardSig = [u8; 64];
+const SIG_CHANGE_THRESHOLD: usize = 6;
+
+fn card_signature(strip_pixels: &[u8], strip_rect: RECT, card: RECT) -> CardSig {
+    let stride = strip_rect.right - strip_rect.left;
+    let w = (card.right - card.left).max(1);
+    // Focus on the upper 60% of the title crop (the title + tag, avoiding animated body/bottom glow).
+    let h = ((card.bottom - card.top) * 60 / 100).max(1);
+    let mut sig = [1u8; 64];
+    for gy in 0..8i32 {
+        let y = card.top + (gy * 2 + 1) * h / 16;
+        for gx in 0..8i32 {
+            let x = card.left + (gx * 2 + 1) * w / 16;
+            let at = (((y - strip_rect.top) * stride + (x - strip_rect.left)) * 4) as usize;
+            sig[(gy * 8 + gx) as usize] = match strip_pixels.get(at..at + 4).map(luma) {
+                Some(v) if v < 55 => 0,
+                Some(v) if v > 185 => 2,
+                _ => 1,
+            };
+        }
+    }
+    sig
+}
+
+fn card_signatures(strip: &StripView, game: RECT, count: usize) -> Vec<CardSig> {
+    (0..count)
+        .map(|index| card_signature(strip.pixels, strip.rect, card_rect(game, count, index)))
+        .collect()
+}
+
+fn sig_changed(a: &CardSig, b: &CardSig) -> bool {
+    a.iter().zip(b.iter()).filter(|(x, y)| x != y).count() >= SIG_CHANGE_THRESHOLD
+}
 
 /// Does this card slot look like a title: bright text pixels sitting inside a dark panel?
 /// Deliberately lenient (a missed offer is far worse than a wasted OCR call).
@@ -744,9 +849,10 @@ impl TitleCache {
 /// Reads slots of a `count`-card layout using our 3-tier recognition pipeline:
 /// 1) `TitleCache` hash hit (~0.005 ms),
 /// 2) pure-Rust augment icon ZNCC template match (~0.05 ms),
-/// 3) single-round parallel Windows OCR fallback only for uncached shared/generic icons.
+/// 3) single-engine Windows OCR fallback (loaded lazily on first miss) only for uncached cards.
+#[allow(clippy::too_many_arguments)]
 fn ocr_cards_with_cache(
-    engines: &[OcrEngine],
+    engines: &mut Vec<OcrEngine>,
     tiers: &Tiers,
     strip: &StripView,
     game: RECT,
@@ -795,6 +901,10 @@ fn ocr_cards_with_cache(
         uncached.push(index);
     }
     if !uncached.is_empty() {
+        if engines.is_empty() {
+            // Single lazy engine: 1.0 ms/card (~3 ms for 3 cards) while saving ~60 MB RAM & ~12 threads.
+            *engines = english_ocr_pool(1)?;
+        }
         reads.extend(ocr_cards(engines, tiers, strip, game, count, &uncached)?);
     }
     Ok(reads)
@@ -802,9 +912,10 @@ fn ocr_cards_with_cache(
 
 type Cards = (Vec<Option<CardChoice>>, Vec<Sample>);
 
-/// Reads a whole `count`-card offer in a single parallel OCR batch (using `cache` when enabled).
+/// Reads a whole `count`-card offer in one pass (using `cache` + icon matching when enabled).
+#[allow(clippy::too_many_arguments)]
 fn read_layout(
-    engines: &[OcrEngine],
+    engines: &mut Vec<OcrEngine>,
     tiers: &Tiers,
     strip: &StripView,
     game: RECT,
@@ -910,14 +1021,14 @@ pub enum OfferEvent {
     },
 }
 
-/// Stateful offer tracker for the polling loop: GPU DXGI capture (GDI fallback), pixel gate,
-/// title-hash cache, and single-round parallel OCR only when needed.
+/// Stateful offer tracker for the polling loop: two-stage DXGI capture (GDI fallback),
+/// shimmer-proof card signatures, title-hash cache, pure-Rust icon ZNCC, and lazy single-engine OCR.
 pub struct Scanner {
     engines: Vec<OcrEngine>,
     capturer: StripCapturer,
     cache: TitleCache,
     active_count: Option<usize>,
-    card_hashes: Vec<u64>,
+    card_sigs: Vec<CardSig>,
     cards: Vec<Option<CardChoice>>,
     samples: Vec<Sample>,
     last_idle_hash: u64,
@@ -927,9 +1038,11 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    pub fn new(engines: Vec<OcrEngine>) -> Self {
+    /// Creates a scanner that loads its single WinRT `OcrEngine` lazily on first OCR fallback,
+    /// keeping idle RAM minimal (~8-12 MB instead of ~80+ MB).
+    pub fn new_lazy() -> Self {
         let cache_path = crate::tray::data_dir().map(|dir| dir.join("title-cache.tsv"));
-        Self::with_cache_path(engines, cache_path)
+        Self::with_cache_path(Vec::new(), cache_path)
     }
 
     pub fn with_cache_path(engines: Vec<OcrEngine>, cache_path: Option<PathBuf>) -> Self {
@@ -938,7 +1051,7 @@ impl Scanner {
             capturer: StripCapturer::new(),
             cache: TitleCache::load(cache_path),
             active_count: None,
-            card_hashes: Vec::new(),
+            card_sigs: Vec::new(),
             cards: Vec::new(),
             samples: Vec::new(),
             last_idle_hash: 0,
@@ -948,7 +1061,7 @@ impl Scanner {
         }
     }
 
-    /// True while an augment offer is currently open on screen (drives adaptive fast polling).
+    /// True while an augment or anvil offer is currently open on screen.
     pub fn is_offer_open(&self) -> bool {
         self.active_count.is_some()
     }
@@ -956,13 +1069,21 @@ impl Scanner {
     /// Forgets the open offer so the next poll starts from scratch.
     pub fn reset(&mut self) {
         self.active_count = None;
-        self.card_hashes.clear();
+        self.card_sigs.clear();
         self.cards.clear();
         self.samples.clear();
         self.empty_streak = 0;
         self.idle_skips = 0;
         self.last_idle_hash = 0;
         self.gate_miss_streak = 0;
+    }
+
+    /// Drops DXGI D3D11, GDI DIB, and lazy WinRT `OcrEngine` when League loses focus so out-of-game
+    /// memory stays minimal (~8-12 MB).
+    pub fn release_idle_resources(&mut self) {
+        self.reset();
+        self.engines.clear();
+        self.capturer.release_resources();
     }
 
     fn learn_from_offer(
@@ -989,8 +1110,12 @@ impl Scanner {
     }
 
     pub fn poll_offer(&mut self, tiers: &Tiers, game: RECT) -> Result<OfferEvent> {
-        let allow_unchanged = self.active_count.is_some() || self.last_idle_hash != 0;
-        let strip = match self.capturer.capture_fast(game, allow_unchanged) {
+        let offer_open = self.active_count.is_some();
+        let allow_unchanged = offer_open || self.last_idle_hash != 0;
+        let strip = match self
+            .capturer
+            .capture_fast(game, allow_unchanged, !offer_open)
+        {
             CaptureFrame::Fresh(strip) => strip,
             CaptureFrame::Unchanged | CaptureFrame::Unavailable => {
                 return Ok(OfferEvent::Unchanged);
@@ -998,9 +1123,15 @@ impl Scanner {
         };
         match self.active_count {
             Some(count) => {
-                let hashes = card_hashes(&strip, game, count);
+                let sigs = card_signatures(&strip, game, count);
                 let changed: Vec<usize> = (0..count)
-                    .filter(|&index| self.card_hashes.get(index) != Some(&hashes[index]))
+                    .filter(|&index| {
+                        self.cards.get(index).copied().flatten().is_none()
+                            || self
+                                .card_sigs
+                                .get(index)
+                                .is_none_or(|prev| sig_changed(prev, &sigs[index]))
+                    })
                     .collect();
                 if changed.is_empty() {
                     return Ok(OfferEvent::Unchanged);
@@ -1009,10 +1140,11 @@ impl Scanner {
                     self.reset();
                     return Ok(OfferEvent::Closed);
                 }
+                let hashes = card_hashes(&strip, game, count);
                 let mut cards = self.cards.clone();
                 let mut samples = self.samples.clone();
                 for (index, stats, sample) in ocr_cards_with_cache(
-                    &self.engines,
+                    &mut self.engines,
                     tiers,
                     &strip,
                     game,
@@ -1031,11 +1163,11 @@ impl Scanner {
                         self.reset();
                         return Ok(OfferEvent::Closed);
                     }
-                    // Keep the old state (and hashes) so the next poll re-reads the same cards.
+                    // Keep the old state so the next poll re-reads the same cards.
                     return Ok(OfferEvent::Unchanged);
                 }
                 self.empty_streak = 0;
-                self.card_hashes = hashes.clone();
+                self.card_sigs = sigs;
                 self.learn_from_offer(tiers, game, &hashes, &cards, &samples);
                 if cards == self.cards {
                     return Ok(OfferEvent::Unchanged);
@@ -1061,7 +1193,7 @@ impl Scanner {
                 for count in [primary, secondary] {
                     let hashes = card_hashes(&strip, game, count);
                     let (cards, samples) = read_layout(
-                        &self.engines,
+                        &mut self.engines,
                         tiers,
                         &strip,
                         game,
@@ -1071,9 +1203,10 @@ impl Scanner {
                         true,
                     )?;
                     if cards.iter().flatten().count() >= MIN_AUTO_CARDS {
+                        let sigs = card_signatures(&strip, game, count);
                         self.gate_miss_streak = 0;
                         self.learn_from_offer(tiers, game, &hashes, &cards, &samples);
-                        self.open(hashes, count, cards, samples);
+                        self.open(sigs, count, cards, samples);
                         return Ok(self.updated(count));
                     }
                     // Skip secondary layout if it didn't even pass the contrast gate.
@@ -1104,10 +1237,9 @@ impl Scanner {
         }
     }
 
-    /// Manual scan (F8): bypasses the title-hash cache for a fresh OCR read, picking the best
-    /// layout in a single parallel batch when pixel contrast is clear.
+    /// Manual scan (F8): bypasses the title-hash cache and icon matcher for a fresh OCR read.
     pub fn force_scan(&mut self, tiers: &Tiers, game: RECT) -> Result<Scan> {
-        let strip = match self.capturer.capture_fast(game, false) {
+        let strip = match self.capturer.capture_fast(game, false, false) {
             CaptureFrame::Fresh(strip) => strip,
             _ => return Ok((3, vec![None; 3], vec![Sample::default(); 3])),
         };
@@ -1116,7 +1248,7 @@ impl Scanner {
         let hashes = card_hashes(&strip, game, primary);
         let (mut count, mut cards, mut samples, mut chosen_hashes) = {
             let (cards, samples) = read_layout(
-                &self.engines,
+                &mut self.engines,
                 tiers,
                 &strip,
                 game,
@@ -1130,7 +1262,7 @@ impl Scanner {
         if cards.iter().flatten().count() < MIN_AUTO_CARDS {
             let alt_hashes = card_hashes(&strip, game, secondary);
             let (alt_cards, alt_samples) = read_layout(
-                &self.engines,
+                &mut self.engines,
                 tiers,
                 &strip,
                 game,
@@ -1147,20 +1279,21 @@ impl Scanner {
             }
         }
         if cards.iter().any(Option::is_some) {
+            let sigs = card_signatures(&strip, game, count);
             self.learn_from_offer(tiers, game, &chosen_hashes, &cards, &samples);
-            self.open(chosen_hashes, count, cards.clone(), samples.clone());
+            self.open(sigs, count, cards.clone(), samples.clone());
         }
         Ok((count, cards, samples))
     }
 
     fn open(
         &mut self,
-        hashes: Vec<u64>,
+        sigs: Vec<CardSig>,
         count: usize,
         cards: Vec<Option<CardChoice>>,
         samples: Vec<Sample>,
     ) {
-        self.card_hashes = hashes;
+        self.card_sigs = sigs;
         self.active_count = Some(count);
         self.cards = cards;
         self.samples = samples;

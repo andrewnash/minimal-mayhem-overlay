@@ -75,18 +75,19 @@ tells the app when League gains or loses focus, and every shortcut is a
 `RegisterHotKey` hotkey, so the UI thread sleeps in `GetMessage` and the scanner
 and live-client threads sleep on a condition variable: **0% CPU** and no wakeups
 outside the League window. When League loses focus the badges and build panel hide
-immediately. While League is focused, the scanner uses GPU-backed **DXGI Desktop
-Duplication** (with automatic GDI fallback) to watch the card strip every 50 ms
-(33 ms while an offer is open), skips unchanged frames with zero copy, matches
-previously seen augments in microseconds via a persistent title-hash cache
-(`title-cache.tsv`) and pure-Rust **augment icon template matching** (bundled
-16×16 sqrt-luminance ZNCC templates for unique augment silhouettes), and runs
-downscaled single-round parallel Windows OCR only for shared/generic icons or
-manual **F8** rescans. A separate live-client thread polls League's loopback API every 500 ms
-while you can shop (3 seconds during combat) and skips repaints whenever your
-build-relevant state hasn't changed. Clean offers and rerolls write nothing to
-disk; only misread cards (or a manual **Ctrl+Shift+D**) save compact diagnostic
-bundles under `%LOCALAPPDATA%\MinimalMayhemOverlay\diag` (capped to the latest 30).
+immediately. While League is focused, the scanner uses GPU-backed two-stage **DXGI Desktop
+Duplication** (reading a tiny ~100 KB probe ribbon every 25 ms and copying the
+full card strip only when card panels appear, with automatic GDI fallback),
+skips unchanged frames and Tab-scoreboard views, matches seen augments in
+microseconds via a persistent title-hash cache (`title-cache.tsv`) and pure-Rust
+**augment icon template matching** (bundled 16×16 sqrt-luminance ZNCC
+templates), and lazily loads a single Windows OCR engine only when needed —
+releasing DXGI and OCR memory whenever League loses focus. A separate
+live-client thread polls League's loopback API every 500 ms while you can shop
+(3 seconds during combat) and skips repaints whenever your build-relevant state
+hasn't changed. Clean offers and rerolls write nothing to disk; only misread
+cards (or a manual **Ctrl+Shift+D**) save compact diagnostic bundles under
+`%LOCALAPPDATA%\MinimalMayhemOverlay\diag` (capped to the latest 30).
 
 The overlay detects your champion from League's local Live Client Data API. To override detection,
 launch with `--champion Lucian` using the Riot champion key (for example,
@@ -120,6 +121,10 @@ champion's item build from ARAM Mayhem statistics, and it follows what you buy:
   champion.
 - **Boots.** The best boots until you buy some, switching to Mercury's Treads
   or Plated Steelcaps against a heavy AP or AD team.
+- **Skills.** Lane-aware ARAM skill max order (`Q > W > E`, adapting to AP vs.
+  AD builds for dual-lane champions) plus live next-skill-point advice
+  (`Lvl up: Q` / `Next: R`) read from your current level and ability ranks —
+  also surfaced in the compact combat pill whenever you have an unspent point.
 
 - **Vs Healing / Vs Shields / Vs Tanks.** One extra callout when the enemy team
   stacks healing, shields or tanks, with the items that answer it.

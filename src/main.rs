@@ -9,6 +9,7 @@ mod dxgi;
 mod icons;
 mod live;
 mod scan;
+mod skills;
 mod tiers;
 mod tray;
 mod updater;
@@ -25,6 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
+    Globalization::Language,
+    Media::Ocr::OcrEngine,
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
@@ -37,13 +40,13 @@ use windows::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Input::KeyboardAndMouse::{
-                HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-                UnregisterHotKey, VIRTUAL_KEY, VK_D, VK_F8, VK_M,
+                GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+                RegisterHotKey, UnregisterHotKey, VIRTUAL_KEY, VK_D, VK_F8, VK_M, VK_TAB,
             },
             WindowsAndMessaging::*,
         },
     },
-    core::{Result, w},
+    core::{HSTRING, Result, w},
 };
 
 const SCAN: i32 = 1;
@@ -60,8 +63,9 @@ const AUTO_DIAG_GAP: Duration = Duration::from_secs(60);
 const WM_FOCUS_CHANGED: u32 = WM_APP + 4;
 /// Posted to the UI thread whenever the worker queues an event.
 const WM_WORKER_EVENT: u32 = WM_APP + 5;
-/// How often the scanner checks for an augment offer while idle vs. while an offer is open.
-const OFFER_IDLE_TICK: Duration = Duration::from_millis(50);
+/// How often the scanner checks for an augment or anvil offer while idle vs. while open.
+/// The 2-stage DXGI probe ribbon (~100 KB) makes 25 ms idle polling nearly free.
+const OFFER_IDLE_TICK: Duration = Duration::from_millis(25);
 const OFFER_ACTIVE_TICK: Duration = Duration::from_millis(33);
 /// How often the dedicated live-client thread rereads your items and enemy team: fast while
 /// shopping (dead or opening 45s) or searching for your champion, relaxed during combat.
@@ -76,7 +80,7 @@ const MAX_SAMPLE_FILES: usize = 600;
 const BUILD_TOP: i32 = 80;
 const BUILD_WIDTH: i32 = 640;
 const BUILD_COMPACT_WIDTH: i32 = 460;
-const BUILD_MAX_ROWS: i32 = 10;
+const BUILD_MAX_ROWS: i32 = 11;
 const BUILD_ROW: i32 = 24;
 const BUILD_PAD: i32 = 12;
 const BADGE_HEIGHT: i32 = 34;
@@ -268,8 +272,9 @@ struct Job {
     tiers: Arc<tiers::Tiers>,
 }
 
-/// Starts the scanner worker (OCR + DXGI capture) and the dedicated live-client poller thread.
-/// The OCR engines are created on the scanner's own multithreaded apartment so they never cross threads.
+/// Starts the scanner worker (2-stage DXGI capture + pure-Rust icons + lazy 1-engine OCR) and
+/// the dedicated live-client poller thread. Verifies English OCR availability without eagerly
+/// loading the ~20 MB WinRT language model at startup.
 fn spawn_worker(shared: &Arc<Shared>) -> std::result::Result<String, String> {
     let (ready, started) = mpsc::sync_channel(1);
     let scan_shared = Arc::clone(shared);
@@ -278,9 +283,15 @@ fn spawn_worker(shared: &Arc<Shared>) -> std::result::Result<String, String> {
         .spawn(move || {
             let setup = (|| -> Result<(scan::Scanner, String)> {
                 unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-                let engines = scan::english_ocr_pool(*scan::CARD_COUNTS.last().unwrap_or(&4))?;
-                let language = engines[0].RecognizerLanguage()?.LanguageTag()?.to_string();
-                Ok((scan::Scanner::new(engines), language))
+                let english = Language::CreateLanguage(&HSTRING::from("en-US"))?;
+                if !OcrEngine::IsLanguageSupported(&english)? {
+                    return Err(windows::core::Error::new(
+                        E_FAIL,
+                        "en-US OCR language pack is not installed",
+                    ));
+                }
+                let language = english.LanguageTag()?.to_string();
+                Ok((scan::Scanner::new_lazy(), language))
             })();
             match setup {
                 Ok((scanner, language)) => {
@@ -395,9 +406,9 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                     return;
                 }
                 let Some(game) = control.focused_game else {
-                    // League is not focused: forget everything and sleep until woken.
+                    // League is not focused: release DXGI/GDI/OCR resources and sleep at 0% CPU.
                     if session.take().is_some() {
-                        scanner.reset();
+                        scanner.release_idle_resources();
                     }
                     control = shared
                         .wake
@@ -465,6 +476,9 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                             format!("Could not read card titles: {error}"),
                         ),
                     }
+                } else if unsafe { GetAsyncKeyState(VK_TAB.0 as i32) } < 0 {
+                    // Skip scanning while the player holds Tab (Scoreboard) to save CPU and avoid
+                    // pointless scoreboard OCR passes.
                 } else {
                     match scanner.poll_offer(&job.tiers, area) {
                         Ok(scan::OfferEvent::Unchanged) => {}
@@ -621,7 +635,7 @@ fn run(check_ocr: bool) -> Result<()> {
             data.patch
         );
 
-        let hook = SetWinEventHook(
+        let hook_fg = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
             None,
@@ -630,10 +644,32 @@ fn run(check_ocr: bool) -> Result<()> {
             0,
             WINEVENT_OUTOFCONTEXT,
         );
-        if hook.0.is_null() {
+        if hook_fg.0.is_null() {
             return Err(windows::core::Error::from_thread());
         }
-        let _hook = HookGuard(hook);
+        let _hook_fg = HookGuard(hook_fg);
+        // Also watch League window show/rename transitions so launching straight from Champ
+        // Select into the game never requires Alt-Tabbing out and back in.
+        let hook_show = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(league_window_hook),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let _hook_show = (!hook_show.0.is_null()).then_some(HookGuard(hook_show));
+        let hook_name = SetWinEventHook(
+            EVENT_OBJECT_NAMECHANGE,
+            EVENT_OBJECT_NAMECHANGE,
+            None,
+            Some(league_window_hook),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let _hook_name = (!hook_name.0.is_null()).then_some(HookGuard(hook_name));
 
         let mut app = App {
             shared,
@@ -711,6 +747,24 @@ unsafe extern "system" fn foreground_hook(
 ) {
     let _ =
         unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_FOCUS_CHANGED, WPARAM(0), LPARAM(0)) };
+}
+
+/// Catches League's `RiotWindowClass` appearing or finishing launch initialization without
+/// waking the UI thread for any other window on the system.
+unsafe extern "system" fn league_window_hook(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    window: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if object == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 && is_league_window(window) {
+        let _ = unsafe {
+            PostThreadMessageW(GetCurrentThreadId(), WM_FOCUS_CHANGED, WPARAM(0), LPARAM(0))
+        };
+    }
 }
 
 /// What the build panel was last drawn from.
@@ -1005,10 +1059,19 @@ impl App {
             // A death or respawn goes back to choosing the panel size automatically.
             self.compact_override = None;
         }
+        let match_started = self.loadout.game_time <= 0.0 && fresh.game_time > 0.0;
+        if champion_changed || match_started {
+            // Loading screen -> live match transition: League's DirectX surface can assert itself
+            // over topmost windows once the match finishes loading, so re-assert HWND_TOPMOST once.
+            self.build_shown = false;
+            self.build_rect = None;
+            self.offer_rect = None;
+        }
         self.champion = Some(champion);
         self.loadout = fresh;
         let stale = self.rendered.as_ref().is_none_or(|rendered| {
             champion_changed
+                || match_started
                 || inputs_changed
                 || shop_changed
                 || rendered.lane != self.lane
@@ -1588,19 +1651,23 @@ fn build_rows(
 ) -> Option<Vec<BuildLine>> {
     let champion = data.champions.get(id)?;
     let plan = builds.plan_with_augments(id, loadout, lane, picked_augments)?;
+    let anvil_profile = builds.anvil_profile(Some(id), loadout, lane, picked_augments);
+    let skill_advice = skills::advice(id, anvil_profile.lane, loadout.level, loadout.skill_levels);
     let lane_tag = if lane == builds::LaneOverride::Auto {
         String::new()
     } else {
         format!("[{}]  ", lane.label())
     };
     if compact {
+        let skill_ping = skill_advice
+            .as_ref()
+            .filter(|a| a.unspent)
+            .and_then(|a| a.next)
+            .map(|key| format!("Lvl up: {key}"));
+        let tag = skill_ping.unwrap_or_else(|| short_tag(&plan));
         let line = if let Some(next) = &plan.next {
             BuildLine::new(
-                format!(
-                    "{lane_tag}Next: {}  ·  {}  ·  Alt+F8",
-                    next.name,
-                    short_tag(&plan)
-                ),
+                format!("{lane_tag}Next: {}  ·  {tag}  ·  Alt+F8", next.name),
                 &[next.name],
             )
         } else if plan.full_build {
@@ -1610,10 +1677,7 @@ fn build_rows(
             )
         } else {
             BuildLine::new(
-                format!(
-                    "{lane_tag}{}  ·  {}  ·  Alt+F8",
-                    champion.name, plan.summary
-                ),
+                format!("{lane_tag}{}  ·  {tag}  ·  Alt+F8", champion.name),
                 &[],
             )
         };
@@ -1690,6 +1754,14 @@ fn build_rows(
     if let Some(boots) = plan.boots {
         rows.push(BuildLine::new(format!("Boots: {boots}"), &[boots]));
     }
+    if let Some(advice) = skill_advice {
+        let label = match (advice.unspent, advice.next) {
+            (true, Some(key)) => format!("Skills: {}  ·  Lvl up: {key}", advice.order),
+            (false, Some(key)) => format!("Skills: {}  ·  Next: {key}", advice.order),
+            _ => format!("Skills: {}", advice.order),
+        };
+        rows.push(BuildLine::new(label, &[]));
+    }
     rows.push(BuildLine::new(
         format!(
             "AramHex {}  ·  {}M Mayhem games  ·  {}",
@@ -1743,11 +1815,27 @@ fn weapon_line(builds: &builds::Builds, id: &str) -> Option<BuildLine> {
     (!items.is_empty()).then(|| BuildLine::new(format!("Weapon: {}", items.join(" / ")), &items))
 }
 
-fn foreground_game() -> Option<HWND> {
-    unsafe {
-        let game = FindWindowW(w!("RiotWindowClass"), w!("League of Legends (TM) Client")).ok()?;
-        (GetForegroundWindow() == game).then_some(game)
+fn is_league_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
     }
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    if len == 0 {
+        return false;
+    }
+    // Match by Riot's window class directly so launch/loading-screen title changes never miss it.
+    let target = "RiotWindowClass";
+    len == target.len()
+        && class[..len]
+            .iter()
+            .zip(target.encode_utf16())
+            .all(|(a, b)| *a == b)
+}
+
+fn foreground_game() -> Option<HWND> {
+    let fg = unsafe { GetForegroundWindow() };
+    is_league_window(fg).then_some(fg)
 }
 
 /// Writes scan samples on a short-lived background thread so disk I/O never delays badges.

@@ -64,14 +64,20 @@ pub struct Loadout {
     pub current_gold: f64,
     pub ability_power: f64,
     pub attack_damage: f64,
+    /// Active player champion level (1..=18) from Live Client Data API.
+    pub level: u8,
+    /// Current `[Q, W, E, R]` ability ranks from Live Client Data API.
+    pub skill_levels: [u8; 4],
 }
 
 impl Loadout {
-    /// True when `other` would produce the same build advice (items, enemies, and escAPADe AP-zero
-    /// state), so a ticking clock or gold total doesn't force the plan to be recomputed.
+    /// True when `other` would produce the same build & skill advice (items, enemies, level/skills,
+    /// and escAPADe AP-zero state), so a ticking clock or gold total doesn't force redraws.
     pub fn same_build_inputs(&self, other: &Self) -> bool {
         self.items == other.items
             && self.enemies == other.enemies
+            && self.level == other.level
+            && self.skill_levels == other.skill_levels
             && (self.ability_power < 1.0) == (other.ability_power < 1.0)
     }
 
