@@ -19,7 +19,6 @@ pub struct Dataset {
 /// `[win-rate delta in percentage points, games]`.
 #[derive(Deserialize)]
 pub struct ChampionAugmentTable {
-    #[allow(dead_code)]
     win: f64,
     augments: HashMap<String, (f64, u32)>,
 }
@@ -97,6 +96,8 @@ pub struct CardStats {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChampionAugmentStats {
     pub tier: char,
+    /// Estimated augment win rate in percent (`champion baseline + win_delta`).
+    pub win_rate: f64,
     /// Win-rate change in percentage points versus the champion's baseline.
     pub win_delta: f64,
     pub games: u32,
@@ -139,7 +140,9 @@ impl Dataset {
 
     pub fn champion_stats(&self, champion: &str, card: CardStats) -> Option<ChampionAugmentStats> {
         let id = &self.augments.get(card.augment_index)?.id;
-        let &(win_delta, games) = self.champion_augments.get(champion)?.augments.get(id)?;
+        let table = self.champion_augments.get(champion)?;
+        let &(win_delta, games) = table.augments.get(id)?;
+        let win_rate = (table.win * 100.0 + win_delta).clamp(0.0, 100.0);
         let tier = match win_delta {
             d if d >= 2.5 => 'S',
             d if d >= 1.0 => 'A',
@@ -149,6 +152,7 @@ impl Dataset {
         };
         Some(ChampionAugmentStats {
             tier,
+            win_rate,
             win_delta,
             games,
         })
@@ -450,6 +454,7 @@ mod tests {
             grade("a"),
             Some(ChampionAugmentStats {
                 tier: 'S',
+                win_rate: 54.5,
                 win_delta: 2.5,
                 games: 900
             })
@@ -526,7 +531,7 @@ mod tests {
             let Some(stats) = data.champion_stats("yasuo", *card) else {
                 continue;
             };
-            assert!(stats.games >= 300);
+            assert!(stats.games >= 150);
             let expected = match stats.win_delta {
                 d if d >= 2.5 => 'S',
                 d if d >= 1.0 => 'A',

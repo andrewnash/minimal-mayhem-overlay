@@ -570,31 +570,6 @@ pub fn preferred_layout(strip_pixels: &[u8], strip_rect: RECT, game: RECT) -> Op
     Some(if hits_4 > hits_3 && hits_3 < 2 { 4 } else { 3 })
 }
 
-/// 2x box-filter downscale of a BGRA crop (4x fewer pixels -> ~2.5-3x faster Windows OCR on
-/// 1440p/4K cards with no loss in title legibility).
-fn downscale_2x(pixels: &[u8], width: i32, height: i32) -> (Vec<u8>, i32, i32) {
-    let dst_w = (width / 2).max(1);
-    let dst_h = (height / 2).max(1);
-    let mut out = Vec::with_capacity((dst_w * dst_h * 4) as usize);
-    let stride = (width * 4) as usize;
-    for y in 0..dst_h as usize {
-        let row0 = (y * 2) * stride;
-        let row1 = row0 + stride;
-        for x in 0..dst_w as usize {
-            let col0 = x * 8;
-            let col1 = col0 + 4;
-            for c in 0..4 {
-                let sum = pixels[row0 + col0 + c] as u32
-                    + pixels[row0 + col1 + c] as u32
-                    + pixels[row1 + col0 + c] as u32
-                    + pixels[row1 + col1 + c] as u32;
-                out.push(((sum + 2) >> 2) as u8);
-            }
-        }
-    }
-    (out, dst_w, dst_h)
-}
-
 /// FNV-1a over a grid of brightness buckets (dark / mid / bright), so hover glow and shimmer
 /// do not change the hash but different text does.
 fn bucket_hash(strip: &[u8], strip_rect: RECT, area: RECT, step: usize) -> u64 {
@@ -677,23 +652,18 @@ pub fn ocr_crops_parallel(
             let Some((tag, pixels, width, height)) = iter.next() else {
                 break;
             };
-            let (ocr_pixels, ocr_w, ocr_h) = if width >= 200 && height >= 160 {
-                downscale_2x(&pixels, width, height)
-            } else {
-                (pixels, width, height)
-            };
             let writer = DataWriter::new()?;
-            writer.WriteBytes(&ocr_pixels)?;
+            writer.WriteBytes(&pixels)?;
             let buffer = writer.DetachBuffer()?;
             let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
                 &buffer,
                 BitmapPixelFormat::Bgra8,
-                ocr_w,
-                ocr_h,
+                width,
+                height,
                 BitmapAlphaMode::Ignore,
             )?;
             let operation = engine.RecognizeAsync(&bitmap)?;
-            pending.push((tag, ocr_pixels, ocr_w, ocr_h, operation));
+            pending.push((tag, pixels, width, height, operation));
         }
         if pending.is_empty() {
             break;
@@ -987,19 +957,26 @@ fn bmp(pixels: &[u8], width: i32, height: i32) -> Vec<u8> {
     file
 }
 
-/// How many polls an unchanged idle frame that looks like an offer is skipped before OCR is
-/// retried anyway (covers an offer whose first read missed and then never changes).
-const IDLE_RECHECK_POLLS: u8 = 4;
+/// How many polls (~300 ms at 25 ms idle ticks) an unchanged idle frame is skipped before retry.
+const IDLE_RECHECK_POLLS: u8 = 12;
 
 /// Consecutive unreadable polls before an open offer is considered closed.
-const CLOSE_AFTER_EMPTY: u8 = 2;
+const CLOSE_AFTER_EMPTY: u8 = 3;
+
+/// Consecutive transient misses before an already-recognized card slot is downgraded to `?`
+/// (~260 ms at 33 ms active ticks — outlasts League's white diagonal shimmer sweep).
+const SLOT_MISS_GRACE: u8 = 8;
+
+/// Polls (~75 ms) to wait when an opening offer has only 2/3 cards so the 3rd card finishes
+/// sliding in before painting a `?` badge.
+const PARTIAL_OPEN_GRACE: u8 = 3;
 
 /// Minimum recognized cards required before an automatic offer opens (prevents 1-card false
 /// positives from the Shop or Tab Scoreboard).
 const MIN_AUTO_CARDS: usize = 2;
 
-/// Consecutive pixel-gate passes with zero valid offer before flagging a possible missed layout.
-const GATE_MISS_THRESHOLD: u8 = 6;
+/// Consecutive pixel-gate passes (~1s at 25 ms ticks) with zero valid offer before saving diag.
+const GATE_MISS_THRESHOLD: u8 = 40;
 
 /// What a [`Scanner::poll_offer`] call found.
 pub enum OfferEvent {
@@ -1029,11 +1006,14 @@ pub struct Scanner {
     cache: TitleCache,
     active_count: Option<usize>,
     card_sigs: Vec<CardSig>,
+    slot_misses: Vec<u8>,
     cards: Vec<Option<CardChoice>>,
     samples: Vec<Sample>,
     last_idle_hash: u64,
     empty_streak: u8,
     idle_skips: u8,
+    partial_wait: u8,
+    open_ticks: u8,
     gate_miss_streak: u8,
 }
 
@@ -1052,11 +1032,14 @@ impl Scanner {
             cache: TitleCache::load(cache_path),
             active_count: None,
             card_sigs: Vec::new(),
+            slot_misses: Vec::new(),
             cards: Vec::new(),
             samples: Vec::new(),
             last_idle_hash: 0,
             empty_streak: 0,
             idle_skips: 0,
+            partial_wait: 0,
+            open_ticks: 0,
             gate_miss_streak: 0,
         }
     }
@@ -1070,10 +1053,13 @@ impl Scanner {
     pub fn reset(&mut self) {
         self.active_count = None;
         self.card_sigs.clear();
+        self.slot_misses.clear();
         self.cards.clear();
         self.samples.clear();
         self.empty_streak = 0;
         self.idle_skips = 0;
+        self.partial_wait = 0;
+        self.open_ticks = 0;
         self.last_idle_hash = 0;
         self.gate_miss_streak = 0;
     }
@@ -1123,10 +1109,12 @@ impl Scanner {
         };
         match self.active_count {
             Some(count) => {
+                self.open_ticks = self.open_ticks.wrapping_add(1);
+                let retry_missing = self.open_ticks % 3 == 0;
                 let sigs = card_signatures(&strip, game, count);
                 let changed: Vec<usize> = (0..count)
                     .filter(|&index| {
-                        self.cards.get(index).copied().flatten().is_none()
+                        (retry_missing && self.cards.get(index).copied().flatten().is_none())
                             || self
                                 .card_sigs
                                 .get(index)
@@ -1143,6 +1131,8 @@ impl Scanner {
                 let hashes = card_hashes(&strip, game, count);
                 let mut cards = self.cards.clone();
                 let mut samples = self.samples.clone();
+                let mut fresh_any = false;
+                let mut fresh_all_none = true;
                 for (index, stats, sample) in ocr_cards_with_cache(
                     &mut self.engines,
                     tiers,
@@ -1154,8 +1144,30 @@ impl Scanner {
                     &self.cache,
                     true,
                 )? {
-                    cards[index] = stats;
-                    samples[index] = sample;
+                    if stats.is_some() {
+                        fresh_any = true;
+                        fresh_all_none = false;
+                        self.slot_misses[index] = 0;
+                        cards[index] = stats;
+                        samples[index] = sample;
+                    } else if cards[index].is_some() {
+                        // Do not flash `?` when a white shimmer sweeps over an already-read card.
+                        self.slot_misses[index] = self.slot_misses[index].saturating_add(1);
+                        if self.slot_misses[index] >= SLOT_MISS_GRACE {
+                            cards[index] = None;
+                            samples[index] = sample;
+                        }
+                    } else {
+                        samples[index] = sample;
+                    }
+                }
+                if !fresh_any && fresh_all_none && changed.len() == count {
+                    self.empty_streak += 1;
+                    if self.empty_streak >= CLOSE_AFTER_EMPTY {
+                        self.reset();
+                        return Ok(OfferEvent::Closed);
+                    }
+                    return Ok(OfferEvent::Unchanged);
                 }
                 if cards.iter().all(Option::is_none) {
                     self.empty_streak += 1;
@@ -1163,11 +1175,15 @@ impl Scanner {
                         self.reset();
                         return Ok(OfferEvent::Closed);
                     }
-                    // Keep the old state so the next poll re-reads the same cards.
                     return Ok(OfferEvent::Unchanged);
                 }
                 self.empty_streak = 0;
-                self.card_sigs = sigs;
+                // Only commit a slot's signature when it matched (so we retry right after shimmer).
+                for &index in &changed {
+                    if cards[index].is_some() && self.slot_misses[index] == 0 {
+                        self.card_sigs[index] = sigs[index];
+                    }
+                }
                 self.learn_from_offer(tiers, game, &hashes, &cards, &samples);
                 if cards == self.cards {
                     return Ok(OfferEvent::Unchanged);
@@ -1179,11 +1195,15 @@ impl Scanner {
             None => {
                 let Some(primary) = preferred_layout(strip.pixels, strip.rect, game) else {
                     self.idle_skips = 0;
+                    self.partial_wait = 0;
                     self.gate_miss_streak = 0;
                     return Ok(OfferEvent::Unchanged);
                 };
                 let hash = strip_hash(strip.pixels, strip.rect);
-                if hash == self.last_idle_hash && self.idle_skips < IDLE_RECHECK_POLLS {
+                if hash == self.last_idle_hash
+                    && self.partial_wait == 0
+                    && self.idle_skips < IDLE_RECHECK_POLLS
+                {
                     self.idle_skips += 1;
                     return Ok(OfferEvent::Unchanged);
                 }
@@ -1202,8 +1222,16 @@ impl Scanner {
                         &self.cache,
                         true,
                     )?;
-                    if cards.iter().flatten().count() >= MIN_AUTO_CARDS {
+                    let recognized = cards.iter().flatten().count();
+                    if recognized >= MIN_AUTO_CARDS {
+                        // If one card is still sliding in / shimmering, wait up to ~75 ms so the
+                        // offer opens cleanly as 3/3 with zero `?` flash.
+                        if recognized < count && self.partial_wait < PARTIAL_OPEN_GRACE {
+                            self.partial_wait += 1;
+                            return Ok(OfferEvent::Unchanged);
+                        }
                         let sigs = card_signatures(&strip, game, count);
+                        self.partial_wait = 0;
                         self.gate_miss_streak = 0;
                         self.learn_from_offer(tiers, game, &hashes, &cards, &samples);
                         self.open(sigs, count, cards, samples);
@@ -1225,6 +1253,7 @@ impl Scanner {
                         }
                     }
                 }
+                self.partial_wait = 0;
                 self.gate_miss_streak = self.gate_miss_streak.saturating_add(1);
                 if self.gate_miss_streak == GATE_MISS_THRESHOLD {
                     return Ok(OfferEvent::GateNoMatch {
@@ -1294,10 +1323,12 @@ impl Scanner {
         samples: Vec<Sample>,
     ) {
         self.card_sigs = sigs;
+        self.slot_misses = vec![0; count];
         self.active_count = Some(count);
         self.cards = cards;
         self.samples = samples;
         self.empty_streak = 0;
+        self.open_ticks = 0;
     }
 
     fn updated(&self, count: usize) -> OfferEvent {
@@ -1608,22 +1639,6 @@ mod tests {
         assert_eq!(preferred_layout(&four, rect, GAME), Some(4));
         let idle = synthetic_strip(120, 3, &[], 0);
         assert_eq!(preferred_layout(&idle, rect, GAME), None);
-    }
-
-    #[test]
-    fn downscale_halves_dimensions_and_averages_pixels() {
-        // 4x4 grid: top-left 2x2 is 100, rest is 200.
-        let mut src = vec![200u8; 4 * 4 * 4];
-        for y in 0..2 {
-            for x in 0..2 {
-                let at = (y * 4 + x) * 4;
-                src[at..at + 4].copy_from_slice(&[100, 100, 100, 255]);
-            }
-        }
-        let (dst, w, h) = downscale_2x(&src, 4, 4);
-        assert_eq!((w, h), (2, 2));
-        assert_eq!(&dst[0..4], &[100, 100, 100, 255]);
-        assert_eq!(&dst[4..8], &[200, 200, 200, 200]);
     }
 
     #[test]

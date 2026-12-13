@@ -508,7 +508,6 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                             samples,
                             any_miss,
                         }) => {
-                            let recognized = cards.iter().flatten().count();
                             shared.post(WorkerEvent::Offer {
                                 generation: job.generation,
                                 count,
@@ -517,7 +516,6 @@ fn worker_main(shared: &Shared, mut scanner: scan::Scanner) {
                                 details: false,
                                 any_miss,
                             });
-                            println!("Augment offer: recognized {recognized}/{count} titles.");
                             // Clean offers cost no disk I/O; only misreads are saved off-thread.
                             if any_miss && last_saved.is_none_or(|at| at.elapsed() >= SAMPLE_GAP) {
                                 save_samples_async(samples);
@@ -1049,7 +1047,16 @@ impl App {
                 }
                 let recognized = cards.iter().flatten().count();
                 if !manual && recognized > 0 {
-                    println!("Augment offer detected: recognized {recognized}/{count} titles.");
+                    let anvil_count = cards
+                        .iter()
+                        .filter(|c| matches!(c, Some(scan::CardChoice::Anvil(_))))
+                        .count();
+                    let kind = if anvil_count > 0 && anvil_count >= recognized - anvil_count {
+                        "Stat Anvil offer"
+                    } else {
+                        "Augment offer"
+                    };
+                    println!("{kind} detected: recognized {recognized}/{count} titles.");
                 }
                 self.last_offer = Some(OfferState {
                     count,
@@ -1088,7 +1095,7 @@ impl App {
                     self.save_diag(
                         "gate-no-match",
                         Some((strip_pixels, strip_rect)),
-                        Some("Pixel gate passed 6 times without recognizing an offer".into()),
+                        Some("Pixel gate stayed active without recognizing an offer".into()),
                     );
                 }
             }
@@ -1114,7 +1121,6 @@ impl App {
             // Loading screen -> live match transition: League's DirectX surface can assert itself
             // over topmost windows once the match finishes loading, so re-assert HWND_TOPMOST and
             // arm the brief Z-order guard for 10s.
-            self.build_shown = false;
             self.build_rect = None;
             self.offer_rect = None;
             self.zorder_guard = ZORDER_GUARD_TICKS;
@@ -1569,8 +1575,7 @@ impl App {
                         .and_then(|(name, card)| data.champion_stats(name, card));
                     let is_best =
                         !details && !reroll && recognized >= 2 && verdict.best_index == Some(index);
-                    let label = card
-                        .map(|card| badge_text(card, champion_stats.filter(|_| !details), is_best));
+                    let label = card.map(|card| badge_text(card, champion_stats, is_best, details));
                     let build_hint = card.filter(|_| !details).and_then(|card| {
                         picks
                             .as_ref()
@@ -1674,24 +1679,33 @@ impl App {
     }
 }
 
-/// The text on a card's badge: the champion's own win-rate change when known, else global pick data.
+/// The text on a card's badge: consistent champion WR + delta when known, compact global pick rank
+/// when champion WR is unavailable, and full pick-rate delta details only on `Shift+F8`.
 fn badge_text(
     card: tiers::CardStats,
     champion: Option<tiers::ChampionAugmentStats>,
     best: bool,
+    details: bool,
 ) -> String {
-    let label = match champion {
-        Some(stats) => format!(
-            "{:+.1} pp WR  ·  {} games",
+    if details {
+        return badge_label(card);
+    }
+    match (champion, best) {
+        (Some(stats), true) => format!(
+            "★ BEST · {:.1}% WR ({:+.1})",
+            stats.win_rate, stats.win_delta
+        ),
+        (Some(stats), false) => format!(
+            "{:.1}% WR ({:+.1}) · {}",
+            stats.win_rate,
             stats.win_delta,
             thousands(stats.games)
         ),
-        None => badge_label(card),
-    };
-    if best {
-        format!("★ BEST  ·  {label}")
-    } else {
-        label
+        (None, true) => format!(
+            "★ BEST · Global #{} · {:.0}%",
+            card.rarity_rank, card.pick_rate
+        ),
+        (None, false) => format!("Global #{} · {:.0}% pick", card.rarity_rank, card.pick_rate),
     }
 }
 
@@ -2475,19 +2489,30 @@ mod tests {
         let (card, _) = tiers.recognize("Jeweled Gauntlet").unwrap();
         let champion = tiers::ChampionAugmentStats {
             tier: 'A',
+            win_rate: 53.34,
             win_delta: 1.34,
             games: 25_276,
         };
         assert_eq!(
-            badge_text(card, Some(champion), false),
-            "+1.3 pp WR  ·  25k games"
+            badge_text(card, Some(champion), false, false),
+            "53.3% WR (+1.3) · 25k"
         );
         assert_eq!(
-            badge_text(card, Some(champion), true),
-            "★ BEST  ·  +1.3 pp WR  ·  25k games"
+            badge_text(card, Some(champion), true, false),
+            "★ BEST · 53.3% WR (+1.3)"
         );
-        let global = badge_text(card, None, true);
-        assert!(global.starts_with("★ BEST  ·  ") && global.contains("% pick"));
+        let global_best = badge_text(card, None, true, false);
+        assert!(
+            global_best.starts_with("★ BEST · Global #") && !global_best.contains("pp"),
+            "{global_best}"
+        );
+        let global = badge_text(card, None, false, false);
+        assert!(
+            global.starts_with("Global #") && global.ends_with("% pick") && !global.contains("pp"),
+            "{global}"
+        );
+        let details = badge_text(card, Some(champion), false, true);
+        assert!(details.contains("% pick"), "{details}");
     }
 
     #[test]

@@ -448,9 +448,11 @@ struct ChampionAugments {
 }
 
 /// Minimum sample for an augment to count: high-rated players first, everyone otherwise.
-const HIGH_BAND_MIN_AUGMENT_GAMES: f64 = 300.0;
+/// Empirical-Bayes shrinkage (`games / (games + AUGMENT_SHRINK_GAMES)`) stabilizes smaller samples.
+const HIGH_BAND_MIN_AUGMENT_GAMES: f64 = 150.0;
 const HIGH_BAND_MIN_HERO_GAMES: f64 = 5000.0;
-const OVERALL_MIN_AUGMENT_GAMES: f64 = 1000.0;
+const OVERALL_MIN_AUGMENT_GAMES: f64 = 150.0;
+const AUGMENT_SHRINK_GAMES: f64 = 200.0;
 
 pub fn build_augments_json(
     src: &AugmentSources,
@@ -650,7 +652,7 @@ pub fn build_augments_json(
                 let high = high_hero.and_then(|(win, augments)| {
                     let stats = augments.get(*numeric)?;
                     let games = number(stats, "games")?;
-                    (games >= HIGH_BAND_MIN_AUGMENT_GAMES && !flag(stats, "low_sample"))
+                    (games >= HIGH_BAND_MIN_AUGMENT_GAMES)
                         .then(|| (number(stats, "win_rate").map(|rate| rate - win), games))
                 });
                 let (delta, games) = match high {
@@ -663,15 +665,16 @@ pub fn build_augments_json(
                         let Some(rate) = number(stats, "win_rate") else {
                             continue;
                         };
-                        if games < OVERALL_MIN_AUGMENT_GAMES || flag(stats, "low_sample") {
+                        if games < OVERALL_MIN_AUGMENT_GAMES {
                             continue;
                         }
                         (rate - overall_win, games)
                     }
                 };
+                let weight = games / (games + AUGMENT_SHRINK_GAMES);
                 picked.insert(
                     (*id).to_string(),
-                    (round_to(delta * 100.0, 10.0), games as u64),
+                    (round_to(delta * 100.0 * weight, 10.0), games as u64),
                 );
             }
             if !picked.is_empty() {
@@ -1306,15 +1309,15 @@ mod tests {
             }),
             heroes: json!({"103": hero_stats(900_000, 0.5, false), "266": hero_stats(900_000, 0.48, false)}),
             hero_augments: json!({
-                "103": {"1": hero_stats(5000, 0.55, false), "2": hero_stats(999, 0.6, false),
-                        "3": hero_stats(5000, 0.7, true), "4": hero_stats(2000, 0.45, false),
+                "103": {"1": hero_stats(5000, 0.55, false), "2": hero_stats(149, 0.6, false),
+                        "3": hero_stats(200, 0.56, true), "4": hero_stats(2000, 0.45, false),
                         "5": hero_stats(5000, 0.9, false)},
                 "266": {"1": hero_stats(5000, 0.5, false)},
             }),
             high: (
                 json!({"103": hero_stats(20_000, 0.52, false), "266": hero_stats(100, 0.4, false)}),
-                json!({"103": {"1": hero_stats(400, 0.58, false), "2": hero_stats(299, 0.9, false),
-                               "4": hero_stats(5000, 0.9, true)},
+                json!({"103": {"1": hero_stats(400, 0.58, false), "2": hero_stats(149, 0.9, false),
+                               "4": hero_stats(100, 0.9, true)},
                        "266": {"1": hero_stats(5000, 0.99, false)}}),
             ),
             champions: json!({"version": "16.23.1", "data": {
@@ -1390,30 +1393,30 @@ mod tests {
             serde_json::from_str(&build_augments_json(&augment_sources(&a), 3).unwrap().json)
                 .unwrap();
         let picks = &doc["champion_augments"];
-        // sil: high band qualifies (400 games), +6 points over the high-band hero win rate (0.52),
-        // which is also the baseline `win` reported for the champion.
-        // gld: high band is too small (299) and overall too (999): dropped. pri: low sample.
-        // fresh: high band is low sample, so overall applies: 0.45 - 0.5 = -5 points.
+        // sil: high band qualifies (400 games), +6.0 * (400/600) = +4.0 pp over high-band win (0.52).
+        // gld: too few games in both bands (149 < 150): dropped.
+        // pri: overall qualifies at 200 games even with AramHex's low_sample flag: +6.0 * (200/400) = +3.0 pp.
+        // fresh: high band too small (100 < 150), so overall applies: -5.0 * (2000/2200) = -4.5 pp.
         // twin_a/b share a name, so they cannot be matched to a numeric id.
         assert_eq!(
             picks["ahri"],
-            json!({"win": 0.52, "augments": {"sil": [6.0, 400], "fresh": [-5.0, 2000]}})
+            json!({"win": 0.52, "augments": {"sil": [4.0, 400], "pri": [3.0, 200], "fresh": [-4.5, 2000]}})
         );
-        // The high band has too few hero games (100 < 5000): overall data is used.
+        // The high band has too few hero games (100 < 5000): overall data is used (+2.0 * 5000/5200 = +1.9).
         assert_eq!(
             picks["aatrox"],
-            json!({"win": 0.48, "augments": {"sil": [2.0, 5000]}})
+            json!({"win": 0.48, "augments": {"sil": [1.9, 5000]}})
         );
         assert!(picks.get("zed").is_none());
 
-        // Without the high band everything comes from overall data.
+        // Without the high band everything comes from overall data (+5.0 * 5000/5200 = +4.8).
         let mut sources = augment_sources(&a);
         sources.high = None;
         let doc: Value =
             serde_json::from_str(&build_augments_json(&sources, 3).unwrap().json).unwrap();
         assert_eq!(
             doc["champion_augments"]["ahri"]["augments"]["sil"],
-            json!([5.0, 5000])
+            json!([4.8, 5000])
         );
     }
 
