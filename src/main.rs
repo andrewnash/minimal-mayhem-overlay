@@ -85,10 +85,12 @@ const ZORDER_GUARD_TICKS: u8 = 10;
 /// Minimum time between saved scan samples, and the most sample files kept on disk.
 const SAMPLE_GAP: Duration = Duration::from_secs(2);
 const MAX_SAMPLE_FILES: usize = 600;
-/// Below League's top-right score and timer readout.
-const BUILD_TOP: i32 = 80;
-const BUILD_WIDTH: i32 = 640;
-const BUILD_COMPACT_WIDTH: i32 = 460;
+/// Top-left off-lane corner of Howling Abyss, clear of top-right Quest/Augment trackers,
+/// the scoreboard, the shop, Discord overlay, chat, and minimap.
+const BUILD_TOP: i32 = 16;
+const BUILD_LEFT: i32 = 16;
+const BUILD_WIDTH: i32 = 520;
+const BUILD_COMPACT_WIDTH: i32 = 400;
 const BUILD_MAX_ROWS: i32 = 11;
 const BUILD_ROW: i32 = 24;
 const BUILD_PAD: i32 = 12;
@@ -2287,7 +2289,7 @@ unsafe fn position_topmost(overlay: HWND, target: RECT) -> Result<()> {
     }
 }
 
-/// Pins the item-build panel to the game's top-right corner once, then repaints in place so
+/// Pins the item-build panel to the game's top-left corner once, then repaints in place so
 /// compact/expanded switches never call `SetWindowPos` or disrupt League's mouse clip border.
 unsafe fn show_build(
     build_overlay: HWND,
@@ -2298,7 +2300,7 @@ unsafe fn show_build(
     shown_rect: &mut Option<RECT>,
 ) -> Result<()> {
     let area = unsafe { game_area(game)? };
-    let width = BUILD_WIDTH.min(area.right - area.left - 32);
+    let width = BUILD_WIDTH.min(area.right - area.left - BUILD_LEFT * 2);
     let max_height = BUILD_PAD * 2 + BUILD_MAX_ROWS * BUILD_ROW;
     let height = max_height.min(area.bottom - area.top - BUILD_TOP - 32);
     if width <= 0 || height < BUILD_PAD * 2 + BUILD_ROW {
@@ -2306,9 +2308,9 @@ unsafe fn show_build(
         return Ok(());
     }
     let target = RECT {
-        left: area.right - width - 16,
+        left: area.left + BUILD_LEFT,
         top: area.top + BUILD_TOP,
-        right: area.right - 16,
+        right: area.left + BUILD_LEFT + width,
         bottom: area.top + BUILD_TOP + height,
     };
     BUILD_ROWS.replace(rows);
@@ -2520,13 +2522,7 @@ unsafe extern "system" fn window_proc(
                         top: HEADER_HEIGHT,
                         bottom: HEADER_HEIGHT + BADGE_HEIGHT,
                     };
-                    let accent = COLORREF(match grade {
-                        Some('S') => 0x007fe3ff,
-                        Some('A') => 0x00f1b8d9,
-                        Some('B') => 0x00ffcea1,
-                        Some('C') => 0x00d0d0a3,
-                        _ => 0x00c0b7b0,
-                    });
+                    let accent = tier_color(*grade);
                     if *is_best {
                         rounded_plate(dc, &rect, BEST_BORDER, 2);
                     } else {
@@ -2636,14 +2632,7 @@ unsafe fn draw_champ_select(dc: HDC, area: &RECT, rows: &mut [champ_select::Cham
                     top,
                     bottom: top + BUILD_ROW,
                 };
-                let tier_color = COLORREF(match tier {
-                    'S' => 0x007fe3ff,
-                    'A' => 0x00f1b8d9,
-                    'B' => 0x00ffcea1,
-                    'C' => 0x00d0d0a3,
-                    _ => 0x00c0b7b0,
-                });
-                SetTextColor(dc, tier_color);
+                SetTextColor(dc, tier_color(Some(tier)));
                 DrawTextW(
                     dc,
                     &mut [tier as u16],
@@ -2671,6 +2660,16 @@ unsafe fn draw_champ_select(dc: HDC, area: &RECT, rows: &mut [champ_select::Cham
     }
 }
 
+fn tier_color(tier: Option<char>) -> COLORREF {
+    COLORREF(match tier {
+        Some('S') => 0x007fe3ff,
+        Some('A') => 0x00f1b8d9,
+        Some('B') => 0x00ffcea1,
+        Some('C') => 0x00d0d0a3,
+        _ => 0x00c0b7b0,
+    })
+}
+
 unsafe fn draw_build(dc: HDC, area: &RECT, rows: &mut [BuildLine]) {
     if rows.is_empty() {
         return;
@@ -2683,9 +2682,9 @@ unsafe fn draw_build(dc: HDC, area: &RECT, rows: &mut [BuildLine]) {
     };
     let height = (BUILD_PAD * 2 + rows.len() as i32 * BUILD_ROW).min(area.bottom - area.top);
     let plate = RECT {
-        left: area.right - width,
+        left: area.left,
         top: area.top,
-        right: area.right,
+        right: area.left + width,
         bottom: area.top + height,
     };
     unsafe {

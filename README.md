@@ -5,7 +5,7 @@ A lightweight native Rust overlay (~2.5 MB standalone binary, zero browser runti
 - **Champ Select lite overlay:** Docked in the upper-right of the League Client while you are in Champ Select, showing your champion's **S–D** tier and ARAM Mayhem win rate, **bench champions sorted highest WR first** (highlighting bench upgrades over your current pick with `★ +X.X`), and your team's AD/AP/Tank/Support balance + average win rate.
 - **Augment offers (3- or 4-card):** Shows each card's **S–D tier**, champion win rate, win-rate delta vs. your champion's baseline, and sample size — e.g. `53.5% WR (+1.8) · 25k`, with a gold **★ BEST** border on the top pick (`★ BEST · 53.5% WR (+1.8)`). When every recognized card underperforms (`< -1.0 pp` WR), a red **REROLL** banner appears above the cards. Cards without champion WR data fall back cleanly to `Global #12 · 19% pick`. Build-warping augments (Jeweled Gauntlet, escAPADe, ADAPt, Tank Engine, Dual Wield, Steel Your Heart, and similar) also display item pairing chips.
 - **Stat Anvil offers:** Recognizes and grades all **24 official stat shards** (**S–D** with a gold **★ BEST** border) using your live champion, build lane, crit cap, picked build-warping augments, enemy team damage/healing/tank profile, and the rolled stat magnitude.
-- **Live item build & skill panel:** A compact top-right panel (one-line pill during combat, full panel while shopping or dead) that adapts in real time to the items you buy, enemy builds, picked build-warping augments, and your current level/ability ranks (`Skills: Q > W > E · Lvl up: Q`).
+- **Live item build & skill panel:** A compact top-left panel (one-line pill during combat, full panel while shopping or dead — clear of League's top-right quest/augment tracker and scoreboard) that adapts in real time to the items you buy, enemy builds, picked build-warping augments, and your current level/ability ranks (`Skills: Q > W > E · Lvl up: Q`).
 
 All overlays are click-through, stay above Borderless League without breaking its mouse-clip border, and hide immediately when an offer closes or League loses focus.
 
@@ -92,7 +92,7 @@ Per-slot miss hysteresis prevents League's white diagonal card shimmer from flas
 
 ### Live item builds & skill order
 
-While League is focused, a dedicated background thread polls League's local Live Client Data API (`127.0.0.1:2999`, every **500 ms** while shopping/dead and **3 s** during combat) and repaints the top-right build panel only when build-relevant state changes:
+While League is focused, a dedicated background thread polls League's local Live Client Data API (`127.0.0.1:2999`, every **500 ms** while shopping/dead and **3 s** during combat) and repaints the top-left build panel only when build-relevant state changes:
 
 - **Core route:** A valid, damage-lane-matched three-item route (or synthesized core when published routes only cover an off-lane build). Owned items get a green icon frame. Going off-route at 3+ items switches the header to a compact summary (e.g. `AD Crit · 100% crit · needs AS`).
 - **Next:** Best next item for your build and enemy team — locks to AD or AP once you buy into a lane, respects the 100% crit cap (two crit items on Yasuo/Yone, four on other champions), prioritizes attack speed when needed, avoids late-game stacking items, and reacts to heavy AP/AD enemy comps.
