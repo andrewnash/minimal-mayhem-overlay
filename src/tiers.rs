@@ -25,6 +25,8 @@ pub struct ChampionAugmentTable {
 
 #[derive(Deserialize)]
 pub struct Champion {
+    #[serde(default)]
+    pub id: u32,
     pub name: String,
 }
 
@@ -136,6 +138,22 @@ impl Dataset {
                 serde_json::from_str(include_str!("../data/augments.json"))
                     .expect("bundled tier dataset")
             })
+    }
+
+    pub fn champion_by_id(&self, id: u32) -> Option<(&str, &Champion)> {
+        if id == 0 {
+            return None;
+        }
+        self.champions
+            .iter()
+            .find(|(_, champ)| champ.id == id)
+            .map(|(key, champ)| (key.as_str(), champ))
+    }
+
+    /// Champion's AramHex baseline win rate in percent (0.0..=100.0).
+    pub fn champion_win_rate(&self, champion: &str) -> Option<f64> {
+        let win = self.champion_augments.get(champion)?.win;
+        (win > 0.0).then_some((win * 100.0).clamp(0.0, 100.0))
     }
 
     pub fn champion_stats(&self, champion: &str, card: CardStats) -> Option<ChampionAugmentStats> {

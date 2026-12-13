@@ -424,6 +424,18 @@ impl Builds {
             .filter_map(|&raw| self.name(item_key(raw)))
     }
 
+    /// Summary for Champ Select: Mayhem baseline win rate (%), games, and primary damage profile.
+    pub fn champion_overview(&self, champion: &str) -> Option<(f64, u32, &'static str)> {
+        let champ = self.champions.get(champion)?;
+        let tag = match self.champion_threat(champion) {
+            Threat::Magic => "AP",
+            Threat::Physical => "AD",
+            Threat::Tank => "Tank",
+            Threat::Support => "Supp",
+        };
+        Some(((champ.win * 100.0).clamp(0.0, 100.0), champ.games, tag))
+    }
+
     /// True when the champion's primary damage profile in Mayhem is AP / Magic.
     #[cfg(test)]
     pub fn is_ap(&self, champion: &str) -> bool {

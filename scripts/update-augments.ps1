@@ -86,7 +86,7 @@ $dragonPatch = "$([int]$major - 10).$minor.1"
 $champions = Get-Utf8Json "https://ddragon.leagueoflegends.com/cdn/$dragonPatch/data/en_US/champion.json" 30
 if ($champions.version -ne $dragonPatch -or -not $champions.data) { throw 'Unexpected Data Dragon champion export' }
 $championRows = foreach ($champion in ($champions.data.PSObject.Properties | Sort-Object Name)) {
-    $entry = [ordered]@{ name = $champion.Value.name; role = $champion.Value.tags[0] }
+    $entry = [ordered]@{ id = [int]$champion.Value.key; name = $champion.Value.name; role = $champion.Value.tags[0] }
     '    "' + $champion.Name.ToLowerInvariant() + '": ' + (ConvertTo-Json -InputObject $entry -Compress)
 }
 # Per-champion augment win rates from AramHex (Chinese servers, CC BY-NC 4.0). The top-5% band is

@@ -4,6 +4,7 @@
 mod anvils;
 mod augment_icons;
 mod builds;
+mod champ_select;
 mod diag;
 mod dxgi;
 mod icons;
@@ -71,6 +72,9 @@ const OFFER_ACTIVE_TICK: Duration = Duration::from_millis(33);
 /// shopping (dead or opening 45s) or searching for your champion, relaxed during combat.
 const LIVE_POLL: Duration = Duration::from_secs(3);
 const LIVE_SHOP_POLL: Duration = Duration::from_millis(500);
+/// How often the live thread checks LCU Champ Select while the League Client window is focused.
+const CHAMP_SELECT_ACTIVE_POLL: Duration = Duration::from_millis(500);
+const CHAMP_SELECT_IDLE_POLL: Duration = Duration::from_millis(1500);
 /// How long the "No augment cards found" notice stays up.
 const EMPTY_NOTICE_MS: u32 = 4000;
 /// Low-cost 1s focus watchdog active while unfocused, plus a brief 10s post-focus Z-order guard
@@ -88,6 +92,10 @@ const BUILD_COMPACT_WIDTH: i32 = 460;
 const BUILD_MAX_ROWS: i32 = 11;
 const BUILD_ROW: i32 = 24;
 const BUILD_PAD: i32 = 12;
+/// Docked in the League Client's upper-right column (below the window chrome, clear of the bench).
+const CHAMP_SELECT_TOP: i32 = 86;
+const CHAMP_SELECT_WIDTH: i32 = 310;
+const CHAMP_SELECT_MAX_ROWS: i32 = 12;
 const BADGE_HEIGHT: i32 = 34;
 const HINT_HEIGHT: i32 = 24;
 const HINT_TOP: i32 = BADGE_HEIGHT + 3;
@@ -111,6 +119,9 @@ thread_local! {
     static BUILD_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
     static BUILD_ROWS: RefCell<Vec<BuildLine>> = const { RefCell::new(Vec::new()) };
     static BUILD_COMPACT: Cell<bool> = const { Cell::new(false) };
+    static CHAMP_SELECT_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
+    static CHAMP_SELECT_ROWS: RefCell<Vec<champ_select::ChampSelectRow>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 struct Header {
@@ -208,6 +219,7 @@ enum WorkerEvent {
         champion: String,
         loadout: builds::Loadout,
     },
+    ChampSelectUpdated(Option<champ_select::ChampSelectState>),
     DataReloaded(
         std::result::Result<
             (
@@ -224,6 +236,7 @@ enum WorkerEvent {
 /// condition variable and uses no CPU.
 struct WorkerControl {
     focused_game: Option<usize>,
+    focused_client: Option<usize>,
     stop: bool,
     manual: Option<ManualScan>,
     force_live_poll: bool,
@@ -323,78 +336,172 @@ fn spawn_worker(shared: &Arc<Shared>) -> std::result::Result<String, String> {
     Ok(language)
 }
 
+enum LiveTarget {
+    Game {
+        hwnd: usize,
+        force: bool,
+        data: Arc<tiers::Dataset>,
+    },
+    Client {
+        hwnd: usize,
+        data: Arc<tiers::Dataset>,
+    },
+}
+
 fn live_worker_main(shared: &Shared) {
     let mut live = live::LiveClient::new();
-    let mut session: Option<usize> = None;
+    let mut lcu = champ_select::LcuClient::new();
+    let mut game_session: Option<usize> = None;
+    let mut client_session: Option<usize> = None;
     let mut champion_known = false;
     let mut last_poll: Option<Instant> = None;
     loop {
-        let (game, force_live, data) = {
+        let target = {
             let mut control = shared.control();
             loop {
                 if control.stop {
                     return;
                 }
-                let Some(game) = control.focused_game else {
-                    if session.take().is_some() {
+                if let Some(game) = control.focused_game {
+                    if client_session.take().is_some() {
+                        lcu.reset();
+                        last_poll = None;
+                    }
+                    if game_session != Some(game) || control.force_live_poll {
+                        let force = std::mem::take(&mut control.force_live_poll);
+                        break LiveTarget::Game {
+                            hwnd: game,
+                            force,
+                            data: Arc::clone(&control.data),
+                        };
+                    }
+                    let wait = if !champion_known || live.in_shop_window() {
+                        LIVE_SHOP_POLL
+                    } else {
+                        LIVE_POLL
+                    };
+                    let remaining = last_poll
+                        .map(|at| wait.saturating_sub(at.elapsed()))
+                        .unwrap_or(Duration::ZERO);
+                    if remaining.is_zero() {
+                        break LiveTarget::Game {
+                            hwnd: game,
+                            force: false,
+                            data: Arc::clone(&control.data),
+                        };
+                    }
+                    let (guard, timeout) = shared
+                        .wake
+                        .wait_timeout(control, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    control = guard;
+                    if timeout.timed_out()
+                        && let Some(game) = control.focused_game
+                    {
+                        let force = std::mem::take(&mut control.force_live_poll);
+                        break LiveTarget::Game {
+                            hwnd: game,
+                            force,
+                            data: Arc::clone(&control.data),
+                        };
+                    }
+                } else if let Some(client) = control.focused_client {
+                    if game_session.take().is_some() {
                         live.reset();
                         champion_known = false;
+                        last_poll = None;
+                    }
+                    if client_session != Some(client) {
+                        break LiveTarget::Client {
+                            hwnd: client,
+                            data: Arc::clone(&control.data),
+                        };
+                    }
+                    let wait = if lcu.in_champ_select() {
+                        CHAMP_SELECT_ACTIVE_POLL
+                    } else {
+                        CHAMP_SELECT_IDLE_POLL
+                    };
+                    let remaining = last_poll
+                        .map(|at| wait.saturating_sub(at.elapsed()))
+                        .unwrap_or(Duration::ZERO);
+                    if remaining.is_zero() {
+                        break LiveTarget::Client {
+                            hwnd: client,
+                            data: Arc::clone(&control.data),
+                        };
+                    }
+                    let (guard, timeout) = shared
+                        .wake
+                        .wait_timeout(control, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    control = guard;
+                    if timeout.timed_out()
+                        && control.focused_game.is_none()
+                        && let Some(client) = control.focused_client
+                    {
+                        break LiveTarget::Client {
+                            hwnd: client,
+                            data: Arc::clone(&control.data),
+                        };
+                    }
+                } else {
+                    if game_session.take().is_some() {
+                        live.reset();
+                        champion_known = false;
+                        last_poll = None;
+                    }
+                    if client_session.take().is_some() {
+                        lcu.reset();
                         last_poll = None;
                     }
                     control = shared
                         .wake
                         .wait(control)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    continue;
-                };
-                if session != Some(game) || control.force_live_poll {
-                    let force = std::mem::take(&mut control.force_live_poll);
-                    break (game, force, Arc::clone(&control.data));
-                }
-                let wait = if !champion_known || live.in_shop_window() {
-                    LIVE_SHOP_POLL
-                } else {
-                    LIVE_POLL
-                };
-                let remaining = last_poll
-                    .map(|at| wait.saturating_sub(at.elapsed()))
-                    .unwrap_or(Duration::ZERO);
-                if remaining.is_zero() {
-                    break (game, false, Arc::clone(&control.data));
-                }
-                let (guard, timeout) = shared
-                    .wake
-                    .wait_timeout(control, remaining)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                control = guard;
-                if timeout.timed_out() {
-                    if let Some(game) = control.focused_game {
-                        let force = std::mem::take(&mut control.force_live_poll);
-                        break (game, force, Arc::clone(&control.data));
-                    }
                 }
             }
         };
 
-        if session != Some(game) {
-            session = Some(game);
-            live.reset();
-            champion_known = false;
-        }
-        if force_live {
-            live.reset();
-        }
-        last_poll = Some(Instant::now());
-        match live.poll(&data) {
-            live::PollSnapshot::Updated(champion, loadout) => {
-                champion_known = true;
-                shared.post(WorkerEvent::LiveUpdated {
-                    champion: champion.to_string(),
-                    loadout,
-                });
+        match target {
+            LiveTarget::Game { hwnd, force, data } => {
+                if game_session != Some(hwnd) {
+                    game_session = Some(hwnd);
+                    live.reset();
+                    champion_known = false;
+                }
+                if force {
+                    live.reset();
+                }
+                last_poll = Some(Instant::now());
+                match live.poll(&data) {
+                    live::PollSnapshot::Updated(champion, loadout) => {
+                        champion_known = true;
+                        shared.post(WorkerEvent::LiveUpdated {
+                            champion: champion.to_string(),
+                            loadout,
+                        });
+                    }
+                    live::PollSnapshot::Unchanged => {}
+                    live::PollSnapshot::NoGame => champion_known = false,
+                }
             }
-            live::PollSnapshot::Unchanged => {}
-            live::PollSnapshot::NoGame => champion_known = false,
+            LiveTarget::Client { hwnd, data } => {
+                if client_session != Some(hwnd) {
+                    client_session = Some(hwnd);
+                    lcu.reset();
+                }
+                last_poll = Some(Instant::now());
+                match lcu.poll(HWND(hwnd as *mut c_void), &data) {
+                    champ_select::ChampSelectPoll::Updated(state) => {
+                        shared.post(WorkerEvent::ChampSelectUpdated(Some(state)));
+                    }
+                    champ_select::ChampSelectPoll::NotInChampSelect => {
+                        shared.post(WorkerEvent::ChampSelectUpdated(None));
+                    }
+                    champ_select::ChampSelectPoll::Unchanged => {}
+                }
+            }
         }
     }
 }
@@ -600,6 +707,7 @@ fn run(check_ocr: bool) -> Result<()> {
         let shared = Arc::new(Shared {
             control: Mutex::new(WorkerControl {
                 focused_game: None,
+                focused_client: None,
                 stop: false,
                 manual: None,
                 force_live_poll: false,
@@ -619,7 +727,9 @@ fn run(check_ocr: bool) -> Result<()> {
         }
         let overlay = create_overlay()?;
         let build_overlay = create_overlay()?;
+        let champ_select_overlay = create_overlay()?;
         BUILD_HWND.set(Some(build_overlay));
+        CHAMP_SELECT_HWND.set(Some(champ_select_overlay));
         // Kept alive until `run` returns; dropping it removes the tray icon.
         let tray = tray::Tray::new(&format!("Minimal Mayhem Overlay  ·  patch {}", data.patch))
             .inspect_err(|error| eprintln!("No tray icon: {error}"))
@@ -678,6 +788,7 @@ fn run(check_ocr: bool) -> Result<()> {
             shared,
             overlay,
             build_overlay,
+            champ_select_overlay,
             tray,
             refreshing: Arc::new(AtomicBool::new(false)),
             data,
@@ -686,6 +797,7 @@ fn run(check_ocr: bool) -> Result<()> {
             champion: champion_override.clone(),
             champion_override,
             game: None,
+            client: None,
             last_game: None,
             loadout: builds::Loadout::default(),
             lane: builds::LaneOverride::Auto,
@@ -698,6 +810,9 @@ fn run(check_ocr: bool) -> Result<()> {
             rendered: None,
             last_offer: None,
             offer_shown: false,
+            champ_select_state: None,
+            champ_select_shown: false,
+            champ_select_rect: None,
             cached_picks: None,
             zorder_guard: 0,
             hotkeys_on: false,
@@ -768,7 +883,10 @@ unsafe extern "system" fn league_window_hook(
     _thread: u32,
     _time: u32,
 ) {
-    if object == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 && is_league_window(window) {
+    if object == OBJID_WINDOW.0
+        && child == CHILDID_SELF as i32
+        && (is_league_window(window) || is_client_window(window))
+    {
         let _ = unsafe {
             PostThreadMessageW(GetCurrentThreadId(), WM_FOCUS_CHANGED, WPARAM(0), LPARAM(0))
         };
@@ -793,6 +911,7 @@ struct App {
     shared: Arc<Shared>,
     overlay: HWND,
     build_overlay: HWND,
+    champ_select_overlay: HWND,
     tray: Option<tray::Tray>,
     refreshing: Arc<AtomicBool>,
     data: Arc<tiers::Dataset>,
@@ -800,8 +919,10 @@ struct App {
     builds: Arc<builds::Builds>,
     champion_override: Option<String>,
     champion: Option<String>,
-    /// The League window that currently has focus.
+    /// The League game window (`RiotWindowClass`) that currently has focus.
     game: Option<HWND>,
+    /// The League Client window (`RCLIENT`) that currently has focus (when not in game).
+    client: Option<HWND>,
     /// The most recent League window, to notice a new game.
     last_game: Option<HWND>,
     loadout: builds::Loadout,
@@ -817,6 +938,9 @@ struct App {
     rendered: Option<RenderedBuild>,
     last_offer: Option<OfferState>,
     offer_shown: bool,
+    champ_select_state: Option<champ_select::ChampSelectState>,
+    champ_select_shown: bool,
+    champ_select_rect: Option<RECT>,
     /// Cached optional `champion-picks.json` for `(patch, champion)` so `render_offer` never hits disk.
     cached_picks: Option<(String, String, Option<tiers::ChampionPicks>)>,
     /// Remaining 1s ticks after gaining focus to verify League hasn't jumped above the overlay.
@@ -832,22 +956,69 @@ impl App {
         }
     }
 
-    /// Reacts to League gaining or losing focus.
+    /// Reacts to League (game or client) gaining or losing focus.
     fn sync_focus(&mut self) {
         let game = foreground_game();
-        if game == self.game {
-            return;
+        if game != self.game {
+            match game {
+                Some(game) => {
+                    self.lose_client_focus();
+                    self.gain_focus(game);
+                }
+                None => self.lose_focus(),
+            }
         }
-        match game {
-            Some(game) => self.gain_focus(game),
-            None => self.lose_focus(),
+        let client = if self.game.is_none() {
+            foreground_client()
+        } else {
+            None
+        };
+        if client != self.client {
+            match client {
+                Some(client) => self.gain_client_focus(client),
+                None => self.lose_client_focus(),
+            }
         }
     }
 
-    /// Runs on the 1s watchdog timer: catches League launching when unfocused, and during the
-    /// first 10s after focus ensures League's DirectX transition never buries the overlay.
+    fn gain_client_focus(&mut self, client: HWND) {
+        self.client = Some(client);
+        self.shared
+            .update(|control| control.focused_client = Some(client.0 as usize));
+        unsafe {
+            SetTimer(
+                Some(self.build_overlay),
+                FOCUS_WATCH_TIMER,
+                FOCUS_WATCH_MS,
+                None,
+            );
+        }
+    }
+
+    fn lose_client_focus(&mut self) {
+        if self.client.is_none() && !self.champ_select_shown {
+            return;
+        }
+        self.client = None;
+        self.champ_select_state = None;
+        self.hide_champ_select();
+        self.shared.update(|control| control.focused_client = None);
+    }
+
+    /// Runs on the 1s watchdog timer: catches League launching when unfocused, keeps the Champ
+    /// Select panel docked if the League Client moves, and during the first 10s after game focus
+    /// ensures League's DirectX transition never buries the overlay.
     fn watch_tick(&mut self) {
         self.sync_focus();
+        if let Some(client) = self.client {
+            if self.champ_select_shown
+                && (unsafe { is_below(self.champ_select_overlay, client) }
+                    || self.champ_select_moved(client))
+            {
+                self.redraw_champ_select();
+            }
+            return;
+        }
         let Some(game) = self.game else {
             return;
         };
@@ -863,6 +1034,14 @@ impl App {
         if self.zorder_guard == 0 {
             let _ = unsafe { KillTimer(Some(self.build_overlay), FOCUS_WATCH_TIMER) };
         }
+    }
+
+    fn champ_select_moved(&self, client: HWND) -> bool {
+        let Ok(area) = (unsafe { game_area(client) }) else {
+            return false;
+        };
+        let target = champ_select_target_rect(area);
+        self.champ_select_rect != target
     }
 
     fn gain_focus(&mut self, game: HWND) {
@@ -1100,6 +1279,7 @@ impl App {
                 }
             }
             WorkerEvent::LiveUpdated { champion, loadout } => self.live_updated(champion, loadout),
+            WorkerEvent::ChampSelectUpdated(state) => self.champ_select_updated(state),
             WorkerEvent::DataReloaded(result) => self.data_reloaded(result),
         }
     }
@@ -1156,6 +1336,71 @@ impl App {
         }
     }
 
+    fn champ_select_updated(&mut self, state: Option<champ_select::ChampSelectState>) {
+        if self.client.is_none() || self.game.is_some() {
+            self.champ_select_state = None;
+            self.hide_champ_select();
+            return;
+        }
+        self.champ_select_state = state;
+        if self.champ_select_state.is_some() {
+            self.redraw_champ_select();
+        } else {
+            self.hide_champ_select();
+        }
+    }
+
+    fn hide_champ_select(&mut self) {
+        CHAMP_SELECT_ROWS.with_borrow_mut(Vec::clear);
+        if self.champ_select_shown {
+            let _ = unsafe { ShowWindow(self.champ_select_overlay, SW_HIDE) };
+        }
+        self.champ_select_shown = false;
+        self.champ_select_rect = None;
+    }
+
+    fn redraw_champ_select(&mut self) {
+        let (Some(client), Some(state)) = (self.client, self.champ_select_state.as_ref()) else {
+            self.hide_champ_select();
+            return;
+        };
+        if !SHOW_BUILDS.get() {
+            self.hide_champ_select();
+            return;
+        }
+        let Some(rows) = champ_select::build_rows(state, &self.data, &self.builds) else {
+            self.hide_champ_select();
+            return;
+        };
+        let Ok(area) = (unsafe { game_area(client) }) else {
+            self.hide_champ_select();
+            return;
+        };
+        let Some(target) = champ_select_target_rect(area) else {
+            self.hide_champ_select();
+            return;
+        };
+        CHAMP_SELECT_ROWS.replace(rows);
+        unsafe {
+            if !self.champ_select_shown
+                || self.champ_select_rect != Some(target)
+                || is_below(self.champ_select_overlay, client)
+            {
+                if let Err(error) = position_topmost(self.champ_select_overlay, target) {
+                    eprintln!("Could not show the Champ Select overlay: {error}");
+                    self.hide_champ_select();
+                    return;
+                }
+                self.champ_select_rect = Some(target);
+            }
+            let _ = InvalidateRect(Some(self.champ_select_overlay), None, false);
+        }
+        if !self.champ_select_shown {
+            self.champ_select_shown = true;
+            println!("Champ Select overlay shown.");
+        }
+    }
+
     fn data_reloaded(
         &mut self,
         result: std::result::Result<
@@ -1190,6 +1435,9 @@ impl App {
                 self.last_offer = None;
                 self.rendered = None;
                 self.redraw_build();
+                if self.champ_select_state.is_some() {
+                    self.redraw_champ_select();
+                }
                 let text = format!(
                     "Patch {}  ·  stats {}  ·  {} augments  ·  {} champions",
                     report.patch, report.stats_date, report.augments, report.champions
@@ -1884,17 +2132,12 @@ fn weapon_line(builds: &builds::Builds, id: &str) -> Option<BuildLine> {
     (!items.is_empty()).then(|| BuildLine::new(format!("Weapon: {}", items.join(" / ")), &items))
 }
 
-fn is_league_window(hwnd: HWND) -> bool {
+fn is_window_class(hwnd: HWND, target: &str) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
     let mut class = [0u16; 32];
     let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
-    if len == 0 {
-        return false;
-    }
-    // Match by Riot's window class directly so launch/loading-screen title changes never miss it.
-    let target = "RiotWindowClass";
     len == target.len()
         && class[..len]
             .iter()
@@ -1902,9 +2145,38 @@ fn is_league_window(hwnd: HWND) -> bool {
             .all(|(a, b)| *a == b)
 }
 
+fn is_league_window(hwnd: HWND) -> bool {
+    // Match by Riot's window class directly so launch/loading-screen title changes never miss it.
+    is_window_class(hwnd, "RiotWindowClass")
+}
+
+fn is_client_window(hwnd: HWND) -> bool {
+    is_window_class(hwnd, "RCLIENT")
+}
+
 fn foreground_game() -> Option<HWND> {
     let fg = unsafe { GetForegroundWindow() };
     is_league_window(fg).then_some(fg)
+}
+
+fn foreground_client() -> Option<HWND> {
+    let fg = unsafe { GetForegroundWindow() };
+    is_client_window(fg).then_some(fg)
+}
+
+fn champ_select_target_rect(area: RECT) -> Option<RECT> {
+    let width = CHAMP_SELECT_WIDTH.min(area.right - area.left - 32);
+    let max_height = BUILD_PAD * 2 + CHAMP_SELECT_MAX_ROWS * BUILD_ROW;
+    let height = max_height.min(area.bottom - area.top - CHAMP_SELECT_TOP - 24);
+    if width < 180 || height < BUILD_PAD * 2 + BUILD_ROW {
+        return None;
+    }
+    Some(RECT {
+        left: area.right - width - 16,
+        top: area.top + CHAMP_SELECT_TOP,
+        right: area.right - 16,
+        bottom: area.top + CHAMP_SELECT_TOP + height,
+    })
 }
 
 /// Writes scan samples on a short-lived background thread so disk I/O never delays badges.
@@ -2196,6 +2468,10 @@ unsafe extern "system" fn window_proc(
             if has_client {
                 BUILD_ROWS.with_borrow_mut(|rows| draw_build(dc, &client, rows));
             }
+        } else if CHAMP_SELECT_HWND.get() == Some(hwnd) {
+            if has_client {
+                CHAMP_SELECT_ROWS.with_borrow_mut(|rows| draw_champ_select(dc, &client, rows));
+            }
         } else {
             BADGES.with_borrow_mut(|badges| {
                 let (Some(first), Some(second), Some(last)) =
@@ -2328,6 +2604,70 @@ unsafe extern "system" fn window_proc(
         }
         let _ = EndPaint(hwnd, &paint);
         LRESULT(0)
+    }
+}
+
+unsafe fn draw_champ_select(dc: HDC, area: &RECT, rows: &mut [champ_select::ChampSelectRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    let width = area.right - area.left;
+    let height = (BUILD_PAD * 2 + rows.len() as i32 * BUILD_ROW).min(area.bottom - area.top);
+    let plate = RECT {
+        left: area.right - width,
+        top: area.top,
+        right: area.right,
+        bottom: area.top + height,
+    };
+    unsafe {
+        rounded_plate(dc, &plate, PLATE_BORDER, 1);
+        for (index, row) in rows.iter_mut().enumerate() {
+            let top = plate.top + BUILD_PAD + index as i32 * BUILD_ROW;
+            let mut text_rect = RECT {
+                left: plate.left + 14,
+                right: plate.right - 14,
+                top,
+                bottom: top + BUILD_ROW,
+            };
+            if let Some(tier) = row.tier {
+                let mut tier_rect = RECT {
+                    left: text_rect.left,
+                    right: text_rect.left + 22,
+                    top,
+                    bottom: top + BUILD_ROW,
+                };
+                let tier_color = COLORREF(match tier {
+                    'S' => 0x007fe3ff,
+                    'A' => 0x00f1b8d9,
+                    'B' => 0x00ffcea1,
+                    'C' => 0x00d0d0a3,
+                    _ => 0x00c0b7b0,
+                });
+                SetTextColor(dc, tier_color);
+                DrawTextW(
+                    dc,
+                    &mut [tier as u16],
+                    &mut tier_rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                text_rect.left = tier_rect.right + 4;
+            }
+            SetTextColor(
+                dc,
+                COLORREF(match row.tone {
+                    champ_select::RowTone::Header | champ_select::RowTone::Upgrade => 0x007fe3ff,
+                    champ_select::RowTone::You => 0x00ffffff,
+                    champ_select::RowTone::Normal => 0x00f5f2ed,
+                    champ_select::RowTone::Muted => 0x00b8aca3,
+                }),
+            );
+            DrawTextW(
+                dc,
+                &mut row.text,
+                &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
     }
 }
 

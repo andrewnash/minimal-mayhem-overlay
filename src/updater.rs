@@ -436,6 +436,7 @@ struct AugmentRow {
 
 #[derive(Serialize)]
 struct ChampionRow {
+    id: u32,
     name: String,
     role: String,
 }
@@ -580,6 +581,9 @@ pub fn build_augments_json(
         .iter()
         .map(|(key, champion)| {
             let row = ChampionRow {
+                id: text(champion, "key")
+                    .and_then(|id| id.parse::<u32>().ok())
+                    .unwrap_or(0),
                 name: text(champion, "name").unwrap_or(key).to_string(),
                 role: champion
                     .get("tags")
@@ -1376,7 +1380,7 @@ mod tests {
         );
         assert_eq!(
             doc["champions"]["ahri"],
-            json!({"name": "Ahri", "role": "Mage"})
+            json!({"id": 103, "name": "Ahri", "role": "Mage"})
         );
         assert_eq!(doc["champions"]["zed"]["role"], "");
         // Joke, unknown-augment and single-augment combos are dropped; partners are named.

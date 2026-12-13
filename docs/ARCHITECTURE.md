@@ -13,6 +13,7 @@ Minimal Mayhem Overlay is a single-binary Windows Win32 + WinRT application buil
 | [`src/anvils.rs`](../src/anvils.rs) | Recognition (including unique prefixes and rolled stat values like `+25%` / `+35`) and build-aware S–D scoring for all 24 official Riot Stat Anvil shards. |
 | [`src/tiers.rs`](../src/tiers.rs) | Bundled/override `augments.json` loader, fuzzy title matcher (`strsim`), per-champion WR grading, best-pick / `REROLL` offer evaluation, build-warping augment item hints, and optional `champion-picks.json` support. |
 | [`src/builds.rs`](../src/builds.rs) | Bundled/override `builds.json` loader, lane-locked item planner (core routes, crit cap, AS needs, unique passive conflict filter, enemy AP/AD/heal/shield/tank callouts, build-warping augment adaptation), and Stat Anvil profile builder. |
+| [`src/champ_select.rs`](../src/champ_select.rs) | Local League Client (LCU) `lockfile` discovery, loopback WinHTTP `/lol-champ-select/v1/session` poller, and Champ Select lite win-rate / bench-ranking panel builder. |
 | [`src/skills.rs`](../src/skills.rs) | 173-champion lane-aware ARAM skill max orders and live next-skill-point advice (`Lvl up: Q` / `Next: R`) respecting ARAM level-3 starts, ult gates (6/11/16), and rank caps. |
 | [`src/live.rs`](../src/live.rs) | Loopback HTTPS client (`127.0.0.1:2999/liveclientdata/allgamedata`) via WinHTTP with semantic diffing so ticking game clock/gold changes never trigger redundant repaints. |
 | [`src/icons.rs`](../src/icons.rs) | Embedded 18×18 BGRA item-icon atlas (`data/item-icons.bin`) with O(1) `HashMap` lookup and direct `SetDIBitsToDevice` GDI drawing. |
@@ -30,14 +31,15 @@ Minimal Mayhem Overlay is a single-binary Windows Win32 + WinRT application buil
 │  Tray + Hotkeys      │                    └───────────────────────┘
 │  1 s Z-order guard   │   WM_APP events    ┌───────────────────────┐
 └──────────────────────┘◄───────────────────│   overlay-live        │
-         │                                  │  Live Client API      │
-         │ on demand (short-lived threads)  │  500 ms shop / 3 s    │
-         ├── overlay-diag (JPEG + state)    │  combat, semantic diff│
+         │                                  │  Game: Live API 500ms │
+         │ on demand (short-lived threads)  │  Client: LCU 500ms/1.5│
+         ├── overlay-diag (JPEG + state)    │  semantic diff        │
          ├── overlay-samples (misread BMPs) └───────────────────────┘
          └── overlay-refresh (WinHTTP)
 ```
 
-- **Outside League:** `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` detects focus loss immediately. Both overlay windows hide, hotkeys unregister, `overlay-scanner` releases DXGI and OCR handles (`release_idle_resources()`), and both worker threads park on a `Condvar`. CPU usage is **0%**.
+- **Outside League (game & client):** `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` detects focus loss immediately. All overlay windows hide, hotkeys unregister, `overlay-scanner` releases DXGI and OCR handles (`release_idle_resources()`), `overlay-live` releases WinHTTP handles, and both worker threads park on a `Condvar`. CPU usage is **0%**.
+- **In League Client (`RCLIENT`):** `overlay-live` reads `lockfile` from the client's install directory (via `QueryFullProcessImageNameW` with fallback to standard Riot Games paths) and polls `/lol-champ-select/v1/session` over loopback HTTPS, showing the click-through `champ_select_overlay` only while in Champ Select. `overlay-scanner` stays parked at **0% CPU**.
 - **Inside League:** A 10-second Z-order watchdog (`FOCUS_WATCH_TIMER`) catches League's loading-screen-to-match DirectX transition and promotes the topmost windows (`HWND_NOTOPMOST → HWND_TOPMOST`) inside `preserve_clip_cursor` so League's mouse-clip border is never cleared.
 - **No `SW_HIDE` while League is focused:** Clearing badges or hiding the build panel while League has focus paints the transparent `COLOR_KEY` instead of calling `ShowWindow(SW_HIDE)`, avoiding Windows DWM cursor-clip side effects.
 

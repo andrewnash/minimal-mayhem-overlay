@@ -2,6 +2,7 @@
 
 A lightweight native Rust overlay (~2.5 MB standalone binary, zero browser runtime) for League of Legends **ARAM Mayhem** on Windows. It sits quietly in the notification area at **0% CPU** outside League and automatically overlays click-through recommendations while you play:
 
+- **Champ Select lite overlay:** Docked in the upper-right of the League Client while you are in Champ Select, showing your champion's **S–D** tier and ARAM Mayhem win rate, **bench champions sorted highest WR first** (highlighting bench upgrades over your current pick with `★ +X.X`), and your team's AD/AP/Tank/Support balance + average win rate.
 - **Augment offers (3- or 4-card):** Shows each card's **S–D tier**, champion win rate, win-rate delta vs. your champion's baseline, and sample size — e.g. `53.5% WR (+1.8) · 25k`, with a gold **★ BEST** border on the top pick (`★ BEST · 53.5% WR (+1.8)`). When every recognized card underperforms (`< -1.0 pp` WR), a red **REROLL** banner appears above the cards. Cards without champion WR data fall back cleanly to `Global #12 · 19% pick`. Build-warping augments (Jeweled Gauntlet, escAPADe, ADAPt, Tank Engine, Dual Wield, Steel Your Heart, and similar) also display item pairing chips.
 - **Stat Anvil offers:** Recognizes and grades all **24 official stat shards** (**S–D** with a gold **★ BEST** border) using your live champion, build lane, crit cap, picked build-warping augments, enemy team damage/healing/tank profile, and the rolled stat magnitude.
 - **Live item build & skill panel:** A compact top-right panel (one-line pill during combat, full panel while shopping or dead) that adapts in real time to the items you buy, enemy builds, picked build-warping augments, and your current level/ability ranks (`Skills: Q > W > E · Lvl up: Q`).
@@ -61,6 +62,15 @@ All shortcuts are native Windows `RegisterHotKey` hotkeys registered **only whil
 | **Ctrl+Shift+F8** | Quit |
 
 ## How recognition & grading work
+
+### Champ Select lite overlay
+
+When the League Client (`RCLIENT`) is focused and you enter Champ Select, the overlay reads your local League Client `lockfile` and polls `/lol-champ-select/v1/session` over loopback HTTPS (500 ms during Champ Select, 1.5 s in lobby, **0% CPU** when the client isn't focused). A click-through panel docks to the client's upper-right dead space (below the window bar, clear of the bench and your team):
+
+- **Your pick (`YOU`):** S–D tier, ARAM Mayhem win rate, and damage profile (`AD` / `AP` / `Tank` / `Supp`), marked `★ YOU` if you already hold the best WR champion available.
+- **Bench (best WR first):** Every bench champion ranked highest win rate to lowest; picks that improve on your current champion by `≥ +0.5%` WR are highlighted in gold with `★` and the WR gain (e.g. `★ 56.6% (+4.2)  Twisted Fate  (AP)`). Before anyone rerolls, teammates' win rates are shown instead.
+- **Team balance footer:** Damage split + average team WR (e.g. `Team: 3 AD · 2 AP · Avg 51.4%`, flagging `(!)` when 4+ champions stack one damage type).
+- **Champion tiers:** `S ≥ 53%` · `A ≥ 51%` · `B ≥ 49%` · `C ≥ 47%` · `D < 47%`.
 
 ### Fast multi-stage card recognition
 
