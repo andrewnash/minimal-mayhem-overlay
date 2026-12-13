@@ -1,257 +1,147 @@
 # Minimal Mayhem Overlay
 
-A native Rust overlay for ARAM Mayhem on Windows. It runs quietly in the
-notification area and, when an augment offer opens, reads the card
-titles (three, or four when an effect adds a choice) and displays each card's
-**S–D tier**, **overall pick rate**, **pick-rate rank within its rarity**, and
-the change since the previous published patch in percentage points (pp).
-When your champion is known, each badge instead shows **that champion's own
-win-rate change** with the augment (in pp versus the champion's baseline, with the
-sample size), graded S–D against the champion, and the best card gets a gold
-**★ BEST** border. If every recognized card loses win rate for your champion, the
-header turns red and says **REROLL**. Augments that reshape a build (Jeweled
-Gauntlet, Tank Engine, Steel Your Heart and similar) list the items to plan
-around. When a **Stat Anvil** offer opens, it grades all 24 official stat shards
-(**S–D** with a gold **★ BEST** border) using your live champion, build lane,
-crit cap, picked build-warping augments (**escAPADe**, **ADAPt**, **Jeweled
-Gauntlet**, **Dual Wield**, **Tank Engine**), enemy team threats, and the
-rolled stat magnitude. The rounded badges sit inside the lower part of each card. They are
-click-through and stay up for as long as the offer is open, and hide when it
-closes or League loses focus.
+A lightweight native Rust overlay (~2.5 MB standalone binary, zero browser runtime) for League of Legends **ARAM Mayhem** on Windows. It sits quietly in the notification area at **0% CPU** outside League and automatically overlays click-through recommendations while you play:
+
+- **Augment offers (3- or 4-card):** Shows each card's **S–D tier**, champion win rate, win-rate delta vs. your champion's baseline, and sample size — e.g. `53.5% WR (+1.8) · 25k`, with a gold **★ BEST** border on the top pick (`★ BEST · 53.5% WR (+1.8)`). When every recognized card underperforms (`< -1.0 pp` WR), a red **REROLL** banner appears above the cards. Cards without champion WR data fall back cleanly to `Global #12 · 19% pick`. Build-warping augments (Jeweled Gauntlet, escAPADe, ADAPt, Tank Engine, Dual Wield, Steel Your Heart, and similar) also display item pairing chips.
+- **Stat Anvil offers:** Recognizes and grades all **24 official stat shards** (**S–D** with a gold **★ BEST** border) using your live champion, build lane, crit cap, picked build-warping augments, enemy team damage/healing/tank profile, and the rolled stat magnitude.
+- **Live item build & skill panel:** A compact top-right panel (one-line pill during combat, full panel while shopping or dead) that adapts in real time to the items you buy, enemy builds, picked build-warping augments, and your current level/ability ranks (`Skills: Q > W > E · Lvl up: Q`).
+
+All overlays are click-through, stay above Borderless League without breaking its mouse-clip border, and hide immediately when an offer closes or League loses focus.
 
 ## Previews
 
-**F8 · Augment stats**
+**Augment badges**
 
-![Three original League augment cards with compact pick-rate badges above the reroll buttons](docs/screenshots/augment-overlay.png)
+![Three original League augment cards with compact badges above the reroll buttons](docs/screenshots/augment-overlay.png)
 
-**Alt+F8 · Champion build**
+**Champion build panel (`Alt+F8`)**
 
 ![Item build panel with Riot item icons in the upper-right corner of Howling Abyss](docs/screenshots/champion-build.png)
 
 These are simulated placements on game screenshots. [Augment screenshot from Hexgate](https://hexgate.app/blog/riot-third-party-apps/) · [Howling Abyss screenshot from Riot Games](https://www.leagueoflegends.com/en-gb/news/dev/dev-bringing-mayhem-to-aram/)
 
-## Run
+## Install & Run
 
-The current version builds from source on Windows with Rust and the Windows
-build tools. The app uses Windows' English OCR capability.
+Builds from source on Windows with Rust (MSVC or GNU toolchain) and uses Windows' built-in English (`en-US`) OCR capability as a fallback when an augment isn't already matched by icon or cache.
 
-1. Clone the repository and run `cargo build --release --locked`.
-2. Run `powershell -ExecutionPolicy Bypass -File scripts/install.ps1`. It copies
-   the exe to `%LOCALAPPDATA%\Programs\Minimal Mayhem Overlay`, adds Desktop and
-   Start menu shortcuts, turns on **Start with Windows**, and starts the app.
-   No admin rights needed. Add `-NoStartup` to skip auto-start, or `-Uninstall`
-   to remove everything.
+1. Clone the repository and build the release binary:
+   ```powershell
+   cargo build --release --locked
+   ```
+2. Install for the current user (no admin rights needed):
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/install.ps1
+   ```
+   This copies the executable to `%LOCALAPPDATA%\Programs\Minimal Mayhem Overlay`, adds Desktop and Start menu shortcuts, enables **Start with Windows**, and starts the app. Pass `-NoStartup` to skip auto-start, or `-Uninstall` to remove everything.
 3. Set League's window mode to **Borderless** and its text language to **English**.
-4. Play ARAM Mayhem. Badges appear by themselves when an augment offer opens.
-   A **?** means a card title could not be matched confidently.
+4. Play ARAM Mayhem. Augment badges, Stat Anvil grades, and the build panel appear automatically. A **?** badge means a card could not be recognized confidently.
 
-The app has no window. It sits in the notification area (you may need to
-pin it from the **^** overflow). Right-click its icon to toggle **Start with
-Windows**, **Refresh patch data**, **Save diagnostic snapshot**, open the log
-folder, or quit. Launching it again while it runs just shows a notice. Output
-goes to `%LOCALAPPDATA%\MinimalMayhemOverlay\overlay.log` (the previous session
-is kept in `overlay.prev.log`, and any panic is written to `crash.log`).
+The app has no main window — it runs in the notification area (you may need to pin it from the **^** overflow). Right-click the tray icon to toggle **Start with Windows**, **Refresh patch data**, **Save diagnostic snapshot**, open the log folder, or quit. Launching a second copy notifies you and exits cleanly.
+
+Logs live in `%LOCALAPPDATA%\MinimalMayhemOverlay\overlay.log` (previous session in `overlay.prev.log`, panics in `crash.log`).
+
+### Command-line options
+
+- `--startup` — silent start (used by the Windows Run key; suppresses the startup toast).
+- `--champion <Key>` — override live champion detection using the Riot champion key (e.g. `--champion Lucian`, `--champion MasterYi`).
+- `--check-ocr` — verify Windows English OCR is installed and ready (pipe in PowerShell, e.g. `.\minimal-mayhem-overlay.exe --check-ocr | Write-Output`).
 
 ### Shortcuts
 
-All shortcuts are real Windows hotkeys registered only while League is focused,
-so other apps keep them the rest of the time.
+All shortcuts are native Windows `RegisterHotKey` hotkeys registered **only while League is focused**, so other applications keep their shortcuts the rest of the time.
 
 | Shortcut | Action |
 | --- | --- |
-| **F8** or **Ctrl+Shift+M** | Rescan the cards by hand, for example after a reroll the overlay missed |
-| **Shift+F8** | Details: data patch, stats date, and global rank movement |
-| **Alt+F8** | Switch the build panel between compact and expanded, and reread your items |
-| **Ctrl+Alt+F8** | Cycle the build lane: Auto → AD → AP → Tank |
-| **Ctrl+F8** | Show or hide the build panel and the augment item chips |
-| **Ctrl+Shift+D** | Save a diagnostic bundle (`state.json` + compressed screenshot) under `%LOCALAPPDATA%\MinimalMayhemOverlay\diag` |
+| **F8** or **Ctrl+Shift+M** | Manually rescan the cards (e.g. after a missed reroll) |
+| **Shift+F8** | Details mode: patch, stats date, pick-rate `pp` movement, and global rank change |
+| **Alt+F8** | Toggle the build panel between compact and expanded, and refresh live items |
+| **Ctrl+Alt+F8** | Cycle build lane override: `Auto → AD → AP → Tank` |
+| **Ctrl+F8** | Show or hide the build panel and augment item pairing chips |
+| **Ctrl+Shift+D** | Save a diagnostic bundle (`state.json` + compressed screenshot) to `%LOCALAPPDATA%\MinimalMayhemOverlay\diag` |
 | **Ctrl+Shift+F8** | Quit |
 
-### Performance
+## How recognition & grading work
 
-Nothing polls while you are not in a game. A Windows foreground-window event hook
-tells the app when League gains or loses focus, and every shortcut is a
-`RegisterHotKey` hotkey, so the UI thread sleeps in `GetMessage` and the scanner
-and live-client threads sleep on a condition variable: **0% CPU** and no wakeups
-outside the League window. When League loses focus the badges and build panel hide
-immediately. While League is focused, the scanner uses GPU-backed two-stage **DXGI Desktop
-Duplication** (reading a tiny ~100 KB probe ribbon every 25 ms and copying the
-full card strip only when card panels appear, with automatic GDI fallback),
-skips unchanged frames and Tab-scoreboard views, matches seen augments in
-microseconds via a persistent title-hash cache (`title-cache.tsv`) and pure-Rust
-**augment icon template matching** (bundled 16×16 sqrt-luminance ZNCC
-templates), and lazily loads a single Windows OCR engine only when needed —
-releasing DXGI and OCR memory whenever League loses focus. A separate
-live-client thread polls League's loopback API every 500 ms while you can shop
-(3 seconds during combat) and skips repaints whenever your build-relevant state
-hasn't changed. Clean offers and rerolls write nothing to disk; only misread
-cards (or a manual **Ctrl+Shift+D**) save compact diagnostic bundles under
-`%LOCALAPPDATA%\MinimalMayhemOverlay\diag` (capped to the latest 30).
+### Fast multi-stage card recognition
 
-The overlay detects your champion from League's local Live Client Data API. To override detection,
-launch with `--champion Lucian` using the Riot champion key (for example,
-`MasterYi`).
-Hints come from the provider's current editorial combo catalog. Historical
-refreshes use the current catalog filtered to augments active in that patch.
-Press **Shift+F8** for the data patch, stats date, and movement in the
-provider's global pick-rate ranking since its previous snapshot.
+When League is focused (`RiotWindowClass`), the scanner polls a tiny ~100 KB **DXGI Desktop Duplication** probe ribbon every **25 ms** (with automatic Win32 GDI fallback), skipping unchanged frames and held-`Tab` scoreboard views. When card panels appear, it copies the card strip and identifies each slot through three progressively deeper tiers:
 
-### Item builds
+1. **Title-hash cache (`title-cache.tsv`):** Instant lookup for cards already seen at your resolution (microseconds).
+2. **Pure-Rust augment icon template matching (`data/augment-icons.bin`):** Zero-mean normalized cross-correlation (ZNCC) over bundled 16×16 `sqrt(luma)` icon templates (~48 µs/card, zero OCR calls for unique icons).
+3. **Lazy native Windows OCR (`Media_Ocr`):** Loaded on demand on native 1:1 card title crops, matched via `strsim` against all active augments and all 24 official Stat Anvil shards (including rolled stat magnitudes like `+25%` / `+35`).
 
-While League is focused, a panel in the top-right corner shows your
-champion's item build from ARAM Mayhem statistics, and it follows what you buy:
+Per-slot miss hysteresis prevents League's white diagonal card shimmer from flashing known cards back to `?`, and a brief slide-in grace waits for all 3 cards to settle before opening the badges. When League loses focus, DXGI and OCR resources are released immediately and all threads sleep on a condition variable (**0% CPU**, < 1 MB working set idle).
 
-- **Core route.** A valid, damage-lane-matched three-item route (or a synthesized
-  core when the published routes only cover an off-lane build). Items you own get
-  a green frame. Once you go off-route at 3+ items, the header switches to a
-  compact build summary (such as `AD Crit · 100% crit · needs AS`).
-- **Next.** The best next item for your current build and enemy team, locking to
-  AD or AP once you buy into a damage lane, respecting the 100% crit cap (two crit
-  items on Yasuo and Yone, four on other champions), prioritizing attack speed if
-  an auto-attack champion has none, avoiding late-game stacking items, and
-  adjusting for heavy AP or AD enemy teams.
-- **Fits your build / Options.** Three more strong items. Items that share a
-  unique passive with one you hold (Maw and Sterak's, LDR and Mortal Reminder,
-  two Hydras, two Tear items) or that repeat its job (a second anti-heal item) are
-  left out.
-- **Vs AP / Vs AD.** When three or more enemies deal mostly magic or mostly
-  physical damage (read from each enemy's live items first, then their Mayhem
-  damage profile), the best lane-appropriate magic-resist or armor items for your
-  champion.
-- **Boots.** The best boots until you buy some, switching to Mercury's Treads
-  or Plated Steelcaps against a heavy AP or AD team.
-- **Skills.** Lane-aware ARAM skill max order (`Q > W > E`, adapting to AP vs.
-  AD builds for dual-lane champions) plus live next-skill-point advice
-  (`Lvl up: Q` / `Next: R`) read from your current level and ability ranks —
-  also surfaced in the compact combat pill whenever you have an unspent point.
+### Augment tiers & verdicts
 
-- **Vs Healing / Vs Shields / Vs Tanks.** One extra callout when the enemy team
-  stacks healing, shields or tanks, with the items that answer it.
-- **Build-warping augments.** When you pick an augment that changes what items
-  you can build (such as **escAPADe**, **ADAPt**, or **Jeweled Gauntlet** —
-  detected from the card you clicked or inferred from live champion stats), the
-  build panel surfaces its synergy items (e.g. Hextech Gunblade, Zhonya's
-  Hourglass, and Banshee's Veil for escAPADe) in **Next** / **Options** and
-  adds a dedicated row for them.
+- **Per-champion win rate (primary):** Uses AramHex per-champion augment win rates (top-5% high-MMR band when available with ≥ 5,000 champion games, otherwise overall; ≥ 150 augment games with empirical-Bayes shrinkage `games / (games + 200)` toward the champion's baseline win rate). Covers ~90–95% of each champion's rollable augment pool.
+  - **S:** `≥ +2.5 pp` · **A:** `≥ +1.0 pp` · **B:** `≥ -0.5 pp` · **C:** `≥ -2.0 pp` · **D:** `< -2.0 pp`
+  - **★ BEST:** Highest champion win-rate delta (when positive or all cards have champion data).
+  - **REROLL:** Shown in red when 2+ cards are recognized and every recognized card has `< -1.0 pp` WR delta for your champion.
+- **Global pick-rate fallback:** For the few augments without champion WR data, cards are graded S–D by overall pick-rate rank within their rarity (`Global #rank · XX% pick`). Press **Shift+F8** anytime to view full global pick-rate `pp` deltas and rank movement.
 
-The panel rereads your items and the enemy team's items from League's loopback
-endpoint every 3 seconds while League is focused. It is the full panel while you can
-shop (the first 45 seconds, or while dead or you own no items) and shrinks to a
-one-line pill during combat, such as `Next: Infinity Edge  ·  Vs 4 AP  ·  Alt+F8`.
-**Alt+F8** flips between the two (until your next death or respawn).
-**Ctrl+Alt+F8** forces the AD, AP or Tank lane when the automatic choice is wrong,
-shown as `[AD]` before the header; it resets to Auto in each new game.
-**Ctrl+F8** hides or shows the panel and the item pairing chips.
-Champion and item names come from
-[Riot Data Dragon](https://developer.riotgames.com/docs/lol#data-dragon), with
-bundled Data Dragon icons. Enemy damage types are inferred from their live items
-first and then from their Mayhem item-holding statistics.
+### Live item builds & skill order
 
-[Build data: AramHex](https://github.com/czgreat/aramhex-data)
-([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)). The
-statistics come from Chinese-server ARAM Mayhem games: routes are the first
-three legendaries players finished, and win rates are for players holding an
-item at the end of the game. Win rates show what tends to go with winning, not
-what causes it.
+While League is focused, a dedicated background thread polls League's local Live Client Data API (`127.0.0.1:2999`, every **500 ms** while shopping/dead and **3 s** during combat) and repaints the top-right build panel only when build-relevant state changes:
 
-### Optional champion match stats
+- **Core route:** A valid, damage-lane-matched three-item route (or synthesized core when published routes only cover an off-lane build). Owned items get a green icon frame. Going off-route at 3+ items switches the header to a compact summary (e.g. `AD Crit · 100% crit · needs AS`).
+- **Next:** Best next item for your build and enemy team — locks to AD or AP once you buy into a lane, respects the 100% crit cap (two crit items on Yasuo/Yone, four on other champions), prioritizes attack speed when needed, avoids late-game stacking items, and reacts to heavy AP/AD enemy comps.
+- **Fits your build / Options:** Three strong alternatives excluding conflicting unique passives (Maw/Sterak's, LDR/Mortal Reminder, double Hydra, double Tear) and redundant roles (second anti-heal).
+- **Enemy counter callouts:**
+  - **Vs AP / Vs AD** when 3+ enemies deal mostly magic or physical damage (inferred from live enemy items first, then Mayhem damage profiles).
+  - **Vs Healing / Vs Shields / Vs Tanks** (one prioritized situational row) when enemies stack healing, shields, or tanks/Heartsteel.
+- **Build-warping augments:** Picking **escAPADe**, **ADAPt**, **Jeweled Gauntlet**, **Dual Wield**, **Tank Engine**, or quest augments (inferred from your click or live stats) adapts **Next** / **Options** and adds a dedicated synergy row.
+- **Boots:** Best tier-2 boots until bought, adapting to Mercury's Treads or Plated Steelcaps into heavy AP/AD teams.
+- **Skills:** Lane-aware ARAM skill max order (`Q > W > E`, adapting to AP vs. AD builds on dual-lane champions) across all 173 champions, plus live level-up prompts (`Lvl up: Q` / `Next: R`) from your current level and ability ranks — also shown in the compact combat pill whenever you have an unspent skill point.
 
-```powershell
-pwsh -NoProfile -File scripts/update-champion-picks.ps1 -Champion Lucian
-.\target\release\minimal-mayhem-overlay.exe
-```
-
-The script writes a small `champion-picks.json` file beside the executable.
-The overlay reads it on demand and uses it when the champion and patch match.
-The percentage is the share of sampled Chinese-server games with that champion
-in which the augment was recorded. The pick count is the numerator. The source
-tracks completed matches, so this share differs from picks divided by offers.
-Unmatched augment names are omitted.
-
-When F8 recognizes **Weapon of Destiny**, the overlay can show up to two
-legendary items most often recorded first for the champion in AramHex's
-published sample. Record order comes from completed games. Press **Ctrl+F8**
-to toggle item pairings. They start enabled on every launch. Regenerate an
-older `champion-picks.json` to add the item records. Without that file, the
-card uses the bundled build data, so the suggestions are the items that
-Weapon of Destiny players on your champion did best with as their first
-legendary.
-
-[Champion data: AramHex](https://github.com/czgreat/aramhex-data)
-([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)).
-The generated file contains matched counts and excludes wins and win rates.
-
-The prototype assumes the default offer layout. It uses Windows' built-in en-US
-OCR. Run `minimal-mayhem-overlay.exe --check-ocr` to check that the OCR language is
-available (pipe it, as in `--check-ocr | Write-Output`, so the terminal waits
-for the result). To help debug misreads, each new offer's title crops and OCR
-text are saved under `%LOCALAPPDATA%\MinimalMayhemOverlay\samples`. Only the
-newest 600 files are kept. Delete that folder at any time. The app waits for
-Windows messages while idle. Champion and item detection read League's loopback
-endpoint while League is focused. The overlay makes no internet requests unless you
-choose **Refresh patch data** from the tray menu. It captures the title regions
-with Win32 GDI, calls Windows OCR through the Rust `windows` crate, and matches
-the recognized text to augment names with `strsim`.
-
-## How tiers are calculated
-
-The bundled [patch snapshot](data/augments.json) groups augments by rarity and splits each
-group into five bands by overall pick-rate rank. These badges measure pick
-popularity across champions. They use a separate grading formula from OP.GG.
-
-[Data: arammayhem.com](https://arammayhem.com/data/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
-The bundled snapshot retains the English name, rarity, and pick rate from each
-active augment row with a published pick rate.
+The panel shows all rows while you can shop (first 45 s, while dead, or with 0 items) and collapses to a one-line pill during combat (`Next: Infinity Edge · Vs 4 AP · Alt+F8`). **Alt+F8** toggles between compact and expanded until your next death/respawn; **Ctrl+Alt+F8** overrides the lane until the next game; **Ctrl+F8** toggles the panel and item chips.
 
 ## Refresh patch data
 
-**From the tray (no rebuild).** Right-click the tray icon and choose **Refresh patch
-data**. The app downloads the latest ARAM Mayhem statistics over HTTPS in the
-background, validates them, and writes `augments.json` and `builds.json` to
-`%LOCALAPPDATA%\MinimalMayhemOverlay\data`. The new data is applied immediately, even
-mid-game, and a notification reports the patch and counts (or the error; nothing is
-written unless every download validated). Those files override the bundled data on
-every launch, and a corrupt override falls back to the bundled copy. Delete the
-`data` folder to return to the bundled snapshot.
+**From the tray (no rebuild).** Right-click the tray icon and click **Refresh patch data**. The app downloads the latest statistics over HTTPS (native WinHTTP) on a background thread, validates every table, and atomically writes `augments.json` and `builds.json` to `%LOCALAPPDATA%\MinimalMayhemOverlay\data`. Changes apply immediately — even mid-game — and override the bundled data on future launches. Corrupt overrides automatically fall back to the bundled copy; delete the `data` folder to revert.
 
-**From source.** Once arammayhem.com publishes the new patch export, run these
-commands from the repository root using PowerShell 7 and Rust:
+**From source.** To update the bundled snapshots before rebuilding:
 
 ```powershell
-pwsh -NoProfile -File scripts/update-augments.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/update-augments.ps1
 pwsh -NoProfile -File scripts/update-builds.ps1
 pwsh -NoProfile -File scripts/update-item-icons.ps1
+pwsh -NoProfile -File scripts/update-augment-icons.ps1
 cargo build --release --locked
 ```
 
-`update-builds.ps1` reads the newest AramHex patch. Pass `-SourcePatch 16.23`
-to pick one (AramHex numbers patches 16.x where arammayhem.com uses 26.x).
-Run the icon script after it, since it packs the icons for every item the
-build data names.
+- `update-augments.ps1` works on both Windows PowerShell 5.1+ and PowerShell 7. Pass `-Patch 26.24` to pin a specific ARAM Mayhem patch.
+- `update-builds.ps1` fetches the newest AramHex patch (pass `-SourcePatch 16.24` to pin one; AramHex uses Riot's `16.x` numbering where arammayhem.com uses `26.x`).
+- Run `update-item-icons.ps1` after `update-builds.ps1` to pack icons for any newly referenced items, and `update-augment-icons.ps1` when new augments are added.
 
-Pass `-Patch 26.22` to select a specific patch and confirm the reported patch
-and stats date before sharing the rebuilt executable. The script replaces the
-bundled snapshot only after validating the export. The app embeds the snapshot
-at build time and grades it offline.
+### Optional per-champion match-share overlay (`champion-picks.json`)
 
-Initial title band and card spacing informed by [Hexsight's OCR implementation](https://github.com/bard58/hexsight/blob/v0.1.2/src/ocr.rs).
+```powershell
+pwsh -NoProfile -File scripts/update-champion-picks.ps1 -Champion Lucian
+```
+
+Places an optional `champion-picks.json` beside the executable to add Chinese-server completed-match share chips and Weapon of Destiny first-item records for that champion on the matching patch. Without it, Weapon of Destiny uses the bundled build data directly.
+
+## Architecture & Diagnostics
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, threading model, capture/recognition pipeline, and data file schemas.
+
+- **Zero background disk writes:** Clean offers and rerolls write nothing to disk. Only misread cards (throttled) or manual **Ctrl+Shift+D** save compressed diagnostic bundles (`state.json` + JPEG screenshot/strip, capped to the latest 30) under `%LOCALAPPDATA%\MinimalMayhemOverlay\diag` and crops under `%LOCALAPPDATA%\MinimalMayhemOverlay\samples` (capped to 600 files).
+- **Offline by default:** Aside from League's local loopback API (`127.0.0.1:2999`), the overlay makes zero network requests unless you explicitly click **Refresh patch data**.
 
 ## Report an issue
 
-When reporting an OCR or placement issue, include the game resolution, display
-scaling, League patch, and whether the game was in Borderless mode. Run
-`minimal-mayhem-overlay.exe --check-ocr` to check the OCR engine. For code
-changes, run `cargo fmt --check` and `cargo test --locked` on Windows.
-[GitHub issues](https://github.com/andrewnash/minimal-mayhem-overlay/issues)
+Press **Ctrl+Shift+D** when something looks off to capture a diagnostic bundle, and include your game resolution, display scaling, League patch, and whether League was in Borderless mode in [GitHub issues](https://github.com/andrewnash/minimal-mayhem-overlay/issues).
 
-## License
+For code changes, run `cargo fmt --check` and `cargo test --locked` on Windows.
 
-The code is licensed under [Beerware, Revision 42](LICENSE). The bundled
-augment data is licensed separately under CC BY 4.0, and the bundled build data
-under CC BY-NC 4.0 (non-commercial use only), as credited above.
+## Credits & License
 
-Minimal Mayhem Overlay is not endorsed by Riot Games and does not reflect
-the views or opinions of Riot Games or anyone officially involved in
-producing or managing Riot Games properties. Riot Games and all associated
-properties are trademarks or registered trademarks of Riot Games, Inc.
+- **Augment pick rates & combos:** [arammayhem.com](https://arammayhem.com/data/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
+- **Per-champion augment win rates & item builds:** [AramHex](https://github.com/czgreat/aramhex-data) ([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) — Chinese-server ARAM Mayhem statistics; win rates show correlation, not causation)
+- **Champion & item metadata / icons:** [Riot Data Dragon](https://developer.riotgames.com/docs/lol#data-dragon) & CommunityDragon (`lol.stringtable.json`)
+- **Initial OCR title-band geometry:** Informed by [Hexsight's OCR implementation](https://github.com/bard58/hexsight/blob/v0.1.2/src/ocr.rs)
+
+The code is licensed under [Beerware, Revision 42](LICENSE). Bundled data files carry their respective CC BY 4.0 and CC BY-NC 4.0 (non-commercial) licenses above.
+
+Minimal Mayhem Overlay is not endorsed by Riot Games and does not reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
